@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+._*
+
+# Build & Release outputs
+Inkstone.app/
+dist/
+*.dmg
+*.zip
+*.o
+*.dSYM/
+.build/
+
+# AI / Agent local configs & skills
+.agents/
+.gemini/
+.claude/
+.cursor/
+.cursorrules
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+
+# Internal design review notes & legacy captures
+设计审查/

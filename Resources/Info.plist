@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>studio.inkstone.paint</string><key>CFBundleName</key><string>InkStone</string>
+<key>CFBundleDisplayName</key><string>砚绘 InkStone</string><key>CFBundleExecutable</key><string>Inkstone</string>
+<key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>1.0.1</string><key>CFBundleVersion</key><string>3</string>
+<key>NSHumanReadableCopyright</key><string>© TigerMaxxin 2026</string>
+<key>CFBundleIconName</key><string>Inkstone</string><key>CFBundleIconFile</key><string>Inkstone</string><key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>NSHighResolutionCapable</key><true/><key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+<key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>InkStone 画稿</string><key>CFBundleTypeRole</key><string>Editor</string><key>LSItemContentTypes</key><array><string>studio.inkstone.paint.document</string></array><key>LSHandlerRank</key><string>Owner</string></dict><dict><key>CFBundleTypeName</key><string>Adobe Photoshop 文档</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSItemContentTypes</key><array><string>com.adobe.photoshop-image</string></array><key>LSHandlerRank</key><string>Alternate</string></dict></array>
+<key>NSFaceIDUsageDescription</key><string>使用触控 ID 解锁受保护的砚绘作品</string>
+<key>UTExportedTypeDeclarations</key><array><dict><key>UTTypeIdentifier</key><string>studio.inkstone.paint.document</string><key>UTTypeConformsTo</key><array><string>public.data</string></array><key>UTTypeDescription</key><string>InkStone 画稿</string><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>inkstone</string></array></dict></dict></array>
+</dict></plist>

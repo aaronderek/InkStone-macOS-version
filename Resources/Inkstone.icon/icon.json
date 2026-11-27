@@ -1,0 +1,64 @@
+{
+  "fill" : {
+    "automatic-gradient" : "extended-srgb:0.08500,0.16000,0.23000,1.00000"
+  },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : "system-light"
+            }
+          ],
+          "image-name" : "Ceramic Brush.png",
+          "name" : "Ceramic Brush"
+        }
+      ],
+      "name" : "Brush",
+      "position" : {
+        "scale" : 0.8,
+        "translation-in-points" : [
+          55,
+          -106
+        ]
+      },
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.42
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.3
+      }
+    },
+    {
+      "layers" : [
+        {
+          "image-name" : "Gouache Stroke.png",
+          "name" : "Gouache Stroke"
+        }
+      ],
+      "name" : "Pigment",
+      "position" : {
+        "scale" : 0.9,
+        "translation-in-points" : [
+          0,
+          2
+        ]
+      },
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.2
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.3
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}

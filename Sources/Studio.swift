@@ -1,0 +1,2334 @@
+import AppKit
+import UniformTypeIdentifiers
+
+final class ColorPair: Plane {
+    private var bgRect: CGRect { CGRect(x: bounds.midX - 2, y: bounds.midY - 2, width: 13, height: 13) }
+    private var fgRect: CGRect { CGRect(x: bounds.midX - 11, y: bounds.midY - 11, width: 15, height: 15) }
+
+    unowned let studio: Studio
+    init(_ studio: Studio) {
+        self.studio = studio
+        super.init()
+        toolTip = "点击前景色打开调色板 · 点击背景色或按 X 交换颜色"
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("前景色与背景色")
+        setAccessibilityCustomActions([
+            NSAccessibilityCustomAction(name: "打开前景色调色板") { [weak self] in
+                guard let self else { return false }
+                studio.openColorStudio(relativeTo: self)
+                return true
+            },
+            NSAccessibilityCustomAction(name: "交换前景和背景色") { [weak self] in
+                guard let self else { return false }
+                self.studio.swapColors()
+                return true
+            },
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ r: NSRect) {
+        let specs: [(CGRect, CGFloat, InkColor)] = [
+            (bgRect, 3, studio.background),
+            (fgRect, 3.5, studio.settings.color),
+        ]
+        for (b, radius, c) in specs {
+            let rounded = NSBezierPath(roundedRect: b, xRadius: radius, yRadius: radius)
+            c.ns.setFill()
+            rounded.fill()
+            NSColor.white.withAlphaComponent(0.58).setStroke()
+            let inner = NSBezierPath(
+                roundedRect: b.insetBy(dx: 0.75, dy: 0.75),
+                xRadius: max(1, radius - 0.75),
+                yRadius: max(1, radius - 0.75)
+            )
+            inner.lineWidth = 0.85
+            inner.stroke()
+            Theme.secondary.withAlphaComponent(0.75).setStroke()
+            rounded.lineWidth = 1
+            rounded.stroke()
+        }
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        let p = convert(e.locationInWindow, from: nil)
+        if fgRect.insetBy(dx: -2, dy: -2).contains(p) && (!bgRect.contains(p) || fgRect.contains(p)) {
+            studio.openColorStudio(relativeTo: self)
+        } else {
+            studio.swapColors()
+        }
+    }
+}
+
+final class ToolBadgeView: Plane {
+    private let iconView = NSImageView()
+    let titleLabel: NSTextField
+    private let textWidth: CGFloat
+
+    init(tool: Tool) {
+        titleLabel = Theme.label(tool.title, 12.5, .semibold, color: Theme.chromeText)
+        titleLabel.usesSingleLineMode = true
+        titleLabel.lineBreakMode = .byTruncatingTail
+        textWidth = ceil(titleLabel.fittingSize.width)
+        super.init(.clear)
+        iconView.image = symbol(tool.icon, 13, weight: .semibold)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.contentTintColor = Theme.chromeText
+        addSubview(iconView)
+        addSubview(titleLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    var idealWidth: CGFloat { 22 + textWidth + 6 }
+
+    override func layout() {
+        super.layout()
+        let h = bounds.height
+        iconView.frame = CGRect(x: 0, y: round((h - 16) * 0.5), width: 16, height: 16)
+        let lh = max(16, ceil(titleLabel.fittingSize.height))
+        titleLabel.frame = CGRect(x: 20, y: round((h - lh) * 0.5), width: max(12, bounds.width - 20), height: lh)
+    }
+}
+
+final class Workspace: Plane {
+    private struct OptionsLayout: Equatable {
+        let tool: Tool
+        let compact: Bool
+        let showsSmudgeDrag: Bool
+        let showsSelectionCommands: Bool
+    }
+
+    private struct OptionItem {
+        let view: NSView
+        let width: CGFloat
+        let tightAfter: Bool
+        let divider: Plane?
+
+        func gap(base: CGFloat, tight: CGFloat, extra: CGFloat) -> CGFloat {
+            (tightAfter ? tight : base) + (divider == nil ? 0 : extra)
+        }
+    }
+
+    unowned let s: Studio
+    let titlebarBackdrop = TitlebarBackdrop(frame: .zero)
+    let options = FloatingGlassPill()
+    let rail = FloatingGlassPill()
+    let colorPill = FloatingGlassPill()
+
+    private let optionsScroll = NSScrollView()
+    private let optionsContent = Plane()
+    private var optionsLayout: OptionsLayout?
+    private var optionUpdates: [() -> Void] = []
+    private var items: [OptionItem] = []
+    var optionItems: [NSView] { items.map(\.view) }
+    var toolButtons = [Tool: ActionButton]()
+    let pair: ColorPair
+    var dividers = [Plane]()
+    weak var brushPresetButton: NSButton?
+    weak var wandToleranceMetric: Metric?
+
+    private var unobscuredWidth: CGFloat { max(0, bounds.width - safeAreaInsets.right) }
+
+    var availableOptionsWidth: CGFloat {
+        let w = unobscuredWidth > 0 ? unobscuredWidth : 1100
+        return max(180, w - 28)
+    }
+
+    init(_ s: Studio) {
+        self.s = s
+        pair = ColorPair(s)
+        super.init(Theme.matte)
+
+        options.cornerRadiusOverride = 20
+        // AppKit can transition the glass content when the capsule resizes.
+        // Keep the controls out of that transition so tool changes are immediate.
+        options.drawsContentAboveGlass = true
+        options.isInteractiveGlass = false
+        rail.cornerRadiusOverride = 22
+        colorPill.cornerRadiusOverride = 22
+
+        addSubview(s.stage)
+        addSubview(titlebarBackdrop)
+        addSubview(options)
+        addSubview(rail)
+        addSubview(colorPill)
+
+        optionsScroll.drawsBackground = false
+        optionsScroll.contentView.drawsBackground = false
+        optionsScroll.scrollerStyle = .overlay
+        optionsScroll.autohidesScrollers = true
+        optionsScroll.horizontalScrollElasticity = .none
+        optionsScroll.verticalScrollElasticity = .none
+        optionsScroll.documentView = optionsContent
+        options.addSubview(optionsScroll)
+
+        for t in Tool.allCases {
+            let hint = t.title + "  " + t.key + (t.isFillTool ? " · 右键切换" : "")
+            let b = ActionButton(t.icon, tip: hint, style: .tool, activeGlyph: t.activeIcon) { s.use(t) }
+            if t.isFillTool {
+                let menu = NSMenu(title: "填充工具")
+                for mode in [Tool.bucket, .gradient] {
+                    let item = s.item(menu, mode.title) { [weak s] in s?.use(mode) }
+                    item.image = symbol(mode.icon)
+                }
+                b.menu = menu
+                b.isHidden = t != s.fillTool
+            }
+            toolButtons[t] = b
+            rail.addSubview(b)
+        }
+        for _ in 0..<3 {
+            let v = Plane(Theme.line)
+            rail.addSubview(v)
+            dividers.append(v)
+        }
+        colorPill.addSubview(pair)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func optionsHorizontalPadding(availOptW: CGFloat) -> CGFloat {
+        availOptW < 840 ? 10 : 14
+    }
+
+    private func optionsGapMetrics(availOptW: CGFloat) -> (baseGap: CGFloat, tightGap: CGFloat, dividerExtraGap: CGFloat) {
+        let compact = availOptW < 840
+        if compact { return (4, 3, 4) }
+        // Tighten the gaps before sacrificing the layer and zoom readouts to a wider sidebar.
+        return availOptW < 1100 ? (8, 4, 6) : (12, 4, 8)
+    }
+
+    private func optionsNaturalWidth(availOptW: CGFloat) -> CGFloat {
+        guard !items.isEmpty else { return 120 }
+        let (baseGap, tightGap, dividerExtraGap) = optionsGapMetrics(availOptW: availOptW)
+        let gaps = items.dropLast().reduce(CGFloat(0)) {
+            $0 + $1.gap(base: baseGap, tight: tightGap, extra: dividerExtraGap)
+        }
+        return items.reduce(0) { $0 + $1.width } + gaps + optionsHorizontalPadding(availOptW: availOptW) * 2
+    }
+
+    func layoutBottomRow() {
+        let w = unobscuredWidth
+        let h = bounds.height
+        guard w > 0, h > 0 else { return }
+
+        let bottomPad: CGFloat = 14
+        let pillH: CGFloat = 40
+        let bottomY = max(bottomPad, h - bottomPad - pillH)
+
+        let availOptW = availableOptionsWidth
+        configureOptionItems()
+        let naturalOptW = ceil(optionsNaturalWidth(availOptW: availOptW))
+
+        let fullRightEdge = s.stage.fullRightBottomMinX()
+        let statusDesiredW = s.stage.statusDesiredWidth
+        let hasStatus = !s.stage.hasEmptyStatus
+        let threePillNeeded = (hasStatus ? statusDesiredW + 12 : 0) + naturalOptW + 12
+
+        let useCompactZoom = threePillNeeded > (fullRightEdge - bottomPad)
+        s.stage.compactZoomHUD = useCompactZoom
+        s.stage.layoutHUD()
+
+        let rightAnchorX = s.stage.rightBottomMinX
+        if !useCompactZoom {
+            let statusMaxX = hasStatus ? s.stage.statusHUD.frame.maxX : bottomPad
+            let minOptX = hasStatus ? (statusMaxX + 12) : bottomPad
+            let maxOptX = rightAnchorX - 12
+            let allowedW = max(1, maxOptX - minOptX)
+            let optW = min(allowedW, max(120, naturalOptW))
+            let idealX = round((w - optW) * 0.5)
+            let optX = clamp(idealX, minOptX, max(minOptX, maxOptX - optW))
+            options.frame = CGRect(x: optX, y: bottomY, width: optW, height: pillH)
+        } else {
+            s.stage.statusHUD.isHidden = true
+            let minOptX: CGFloat = bottomPad
+            let maxOptX = rightAnchorX - 10
+            let maxOptW = max(1, maxOptX - minOptX)
+            let optW = min(maxOptW, max(120, naturalOptW))
+            let optX = round(minOptX + max(0, (maxOptW - optW) * 0.5))
+            options.frame = CGRect(x: optX, y: bottomY, width: optW, height: pillH)
+        }
+        layoutOptionItems(availOptW: availOptW)
+    }
+
+    override func layout() {
+        super.layout()
+        let h = bounds.height
+
+        s.stage.frame = bounds
+        s.stage.needsLayout = true
+        let titlebarBottom = window.map { convert($0.contentLayoutRect, from: nil).minY } ?? 0
+        let controlsHeight = max(safeAreaInsets.top, titlebarBottom)
+        titlebarBackdrop.controlsHeight = controlsHeight
+        titlebarBackdrop.frame = CGRect(x: 0, y: 0, width: bounds.width, height: min(h, controlsHeight + 12))
+        titlebarBackdrop.isHidden = controlsHeight <= 0
+        layoutBottomRow()
+
+        let bottomY = max(14, h - 14 - 40)
+        let railW: CGFloat = 44
+        let railTopLimit: CGFloat = 56
+        let railBottomLimit = bottomY - 12
+        let availH = max(200, railBottomLimit - railTopLimit)
+        let btnH: CGFloat
+        let divGap: CGFloat
+        if availH < 412 {
+            btnH = 28
+            divGap = 6
+        } else if availH < 460 {
+            btnH = 30
+            divGap = 7
+        } else {
+            btnH = 34
+            divGap = 9
+        }
+        let btnStep: CGFloat = btnH + 2
+        let topPad: CGFloat = 5
+        let bottomPad: CGFloat = 5
+        let colorGap: CGFloat = 10
+        let colorSize: CGFloat = 44
+        let railH = topPad + CGFloat(Tool.railTools.count) * btnStep - 2 + 3 * divGap + bottomPad
+        let totalLeftH = railH + colorGap + colorSize
+        let railY = round(railTopLimit + max(0, (availH - totalLeftH) * 0.5))
+        rail.frame = CGRect(x: 12, y: railY, width: railW, height: railH)
+
+        var y = topPad
+        var k = 0
+        for t in Tool.railTools {
+            if [Tool.lasso, .move, .hand].contains(t) {
+                dividers[k].frame = CGRect(x: 11, y: y + floor((divGap - 1) * 0.5), width: 22, height: 1)
+                k += 1
+                y += divGap
+            }
+            toolButtons[t]?.frame = CGRect(x: 5, y: y, width: 34, height: btnH)
+            if t == .bucket { toolButtons[.gradient]?.frame = toolButtons[t]!.frame }
+            y += btnStep
+        }
+        colorPill.frame = CGRect(x: 12, y: rail.frame.maxY + colorGap, width: colorSize, height: colorSize)
+        pair.frame = CGRect(x: 0, y: 0, width: colorSize, height: colorSize)
+        s.stage.input.updatePointer()
+    }
+
+    private func layoutOptionItems(availOptW: CGFloat) {
+        guard !items.isEmpty else { return }
+        let optW = options.bounds.width
+        let optH = options.bounds.height
+        let leftPad = optionsHorizontalPadding(availOptW: availOptW)
+        let contentWidth = ceil(optionsNaturalWidth(availOptW: availOptW))
+        optionsScroll.frame = options.bounds
+        optionsScroll.hasHorizontalScroller = contentWidth > optW
+        optionsContent.frame = CGRect(x: 0, y: 0, width: max(optW, contentWidth), height: optH)
+        let (baseGap, tightGap, dividerExtraGap) = optionsGapMetrics(availOptW: availOptW)
+
+        var x = leftPad
+        for (index, item) in items.enumerated() {
+            let height: CGFloat
+            if item.view is Metric {
+                height = 32
+            } else if item.view is NSTextField {
+                height = max(16, ceil(item.view.fittingSize.height))
+            } else {
+                height = 26
+            }
+            item.view.frame = CGRect(x: x, y: round((optH - height) * 0.5), width: item.width, height: height)
+            let gap = item.gap(base: baseGap, tight: tightGap, extra: dividerExtraGap)
+            if index < items.count - 1 {
+                item.divider?.frame = CGRect(
+                    x: round(x + item.width + gap * 0.5), y: round((optH - 18) * 0.5), width: 1, height: 18)
+            }
+            x += item.width + gap
+        }
+    }
+
+    func updateWandToleranceUI(_ tolerance: Int) {
+        wandToleranceMetric?.show(Double(tolerance))
+        s.inspector.syncToolOptions()
+    }
+
+    private func makeToolBadge(_ tool: Tool) -> (NSView, CGFloat) {
+        let badge = ToolBadgeView(tool: tool)
+        return (badge, badge.idealWidth)
+    }
+
+    func updateOptions() {
+        let updatedLayout = configureOptionItems()
+        syncOptionValues()
+        for (tool, button) in toolButtons { button.chosen = tool == s.tool }
+        for tool in [Tool.bucket, .gradient] {
+            let button = toolButtons[tool]
+            button?.isHidden = tool != s.fillTool
+            button?.menu?.item(at: 0)?.state = s.fillTool == .bucket ? .on : .off
+            button?.menu?.item(at: 1)?.state = s.fillTool == .gradient ? .on : .off
+        }
+        if updatedLayout {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+    }
+
+    @discardableResult
+    private func configureOptionItems() -> Bool {
+        let layout = OptionsLayout(
+            tool: s.tool,
+            compact: availableOptionsWidth < 840,
+            showsSmudgeDrag: s.tool == .smudge && !s.settings.axisLock,
+            showsSelectionCommands: s.tool.hasSelectionCommands && s.stage.input.hasCommittedSelection
+        )
+        guard optionsLayout != layout else { return false }
+        optionsLayout = layout
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for item in items {
+            item.view.removeFromSuperview()
+            item.divider?.removeFromSuperview()
+        }
+        optionsScroll.contentView.scroll(to: .zero)
+        optionsScroll.reflectScrolledClipView(optionsScroll.contentView)
+        items = []
+        optionUpdates = []
+        brushPresetButton = nil
+        wandToleranceMetric = nil
+
+        makeToolOptions(compact: layout.compact, inInspector: false, add: { view, width, tightAfter, divider in
+            optionsContent.addSubview(view)
+            let separator = divider ? Plane(Theme.line) : nil
+            if let separator { optionsContent.addSubview(separator) }
+            items.append(OptionItem(view: view, width: width, tightAfter: tightAfter, divider: separator))
+        }, update: { optionUpdates.append($0) })
+        return true
+    }
+
+    func makeInspectorOptions(add: (NSView) -> Void, update: (@escaping () -> Void) -> Void) {
+        makeToolOptions(compact: false, inInspector: true, add: { view, _, _, _ in add(view) }, update: update)
+    }
+
+    private func syncOptionValues() {
+        optionUpdates.forEach { $0() }
+        s.inspector.syncToolOptions()
+    }
+
+    private func makeToolOptions(
+        compact: Bool, inInspector: Bool,
+        add item: (NSView, CGFloat, Bool, Bool) -> Void,
+        update: (@escaping () -> Void) -> Void
+    ) {
+        func add(_ view: NSView, _ width: CGFloat, tightAfter: Bool = false, divider: Bool = false) {
+            if !inInspector, let button = view as? ActionButton { button.titleTextColor = Theme.chromeText }
+            item(view, width, tightAfter, divider)
+        }
+
+        func metric(
+            _ label: String, min: Double, max: Double, suffix: String = "", log: Bool = false,
+            decimals: Int = 0, signed: Bool = false, action: @escaping (Double) -> Void
+        ) -> Metric {
+            Metric(label, min: min, max: max, suffix: suffix, log: log, decimals: decimals, signed: signed,
+                   labelColor: inInspector ? Theme.secondary : Theme.chromeText,
+                   valueColor: inInspector ? Theme.text : Theme.chromeText) { [weak self] value in
+                action(value)
+                self?.syncOptionValues()
+            }
+        }
+
+        func addMetric(
+            _ metric: Metric, _ width: CGFloat, tightAfter: Bool = false, divider: Bool = false,
+            value: @escaping () -> Double
+        ) {
+            metric.show(value())
+            add(metric, max(width, metric.minimumReadableWidth), tightAfter: tightAfter, divider: divider)
+            update {
+                let current = value()
+                if abs(metric.value - current) > 0.0001 { metric.show(current) }
+            }
+        }
+
+        func addToggle(
+            _ button: ActionButton, _ width: CGFloat, divider: Bool = false,
+            selected: @escaping () -> Bool
+        ) {
+            button.chosen = selected()
+            add(button, width, divider: divider)
+            update { button.chosen = selected() }
+        }
+
+        let s = self.s
+        func addPigmentToggle(_ width: CGFloat, divider: Bool = false) {
+            let button = ActionButton("drop", compact ? "" : "颜料混色", tip: "开启后模拟真实颜料混色",
+                                      style: .prominent, activeGlyph: "drop.fill") {
+                s.settings.pigment.toggle()
+                s.root.updateOptions()
+            }
+            add(button, width, divider: divider)
+            update {
+                let erasing = s.tool == .willow && (s.engine.willow?.mode ?? s.willowMode) == .erase
+                button.isEnabled = !erasing
+                button.chosen = !erasing && s.settings.pigment
+            }
+        }
+
+        func addInvertSelection(divider: Bool = false) {
+            add(ActionButton("arrow.triangle.2.circlepath", compact ? "" : "反选", tip: "反选当前选区 ⇧⌘I") {
+                s.invertSelection()
+            }, compact ? 30 : 60, divider: divider)
+        }
+
+        if s.tool != .brush && !inInspector {
+            let (badge, width) = makeToolBadge(s.tool)
+            add(badge, width, divider: true)
+        }
+
+        if s.tool == .brush {
+            let presetBtn = NSButton(title: s.selectedPreset.title, target: self, action: #selector(openLibrary))
+            presetBtn.image = symbol("paintbrush.pointed", 13)
+            presetBtn.imagePosition = .imageLeading
+            presetBtn.isBordered = false
+            presetBtn.font = .systemFont(ofSize: 12, weight: .medium)
+            presetBtn.lineBreakMode = .byTruncatingTail
+            presetBtn.toolTip = "打开笔刷库"
+            if !inInspector { brushPresetButton = presetBtn }
+            add(presetBtn, compact ? 80 : 114, divider: true)
+            update {
+                presetBtn.title = s.selectedPreset.title
+                presetBtn.setAccessibilityLabel("打开笔刷库，当前" + presetBtn.title)
+            }
+
+            let size = metric("笔尖", min: 1, max: 512, suffix: " px", log: true, decimals: 1) { v in
+                s.settings.size = CGFloat(v)
+                s.saveSize()
+                s.inspector.refreshBrushPreview()
+                s.stage.input.needsDisplay = true
+            }
+            addMetric(size, compact ? 72 : 110, tightAfter: true) { s.settings.size }
+
+            let pressureSize = ActionButton("scribble.variable", tip: "压感控制大小", style: .subtleToggle) {
+                s.settings.profile.pressureSizeEnabled.toggle()
+                s.syncBrushUI()
+            }
+            addToggle(pressureSize, 28, divider: true) { s.settings.profile.pressureSizeEnabled }
+
+            let op = metric("不透明度", min: 1, max: 100, suffix: "%") { v in
+                s.settings.opacity = Float(v / 100)
+                s.inspector.refreshBrushPreview()
+            }
+            addMetric(op, compact ? 82 : 104, tightAfter: true) { Double(s.settings.opacity) * 100 }
+
+            let pressureOpacity = ActionButton("circle.lefthalf.filled", tip: "压感控制不透明度", style: .subtleToggle) {
+                s.settings.profile.pressureOpacityEnabled.toggle()
+                s.syncBrushUI()
+            }
+            addToggle(pressureOpacity, 28, divider: true) { s.settings.profile.pressureOpacityEnabled }
+
+            let flowMetric = metric("流量", min: 1, max: 100, suffix: "%") { v in
+                s.settings.profile.flow = clamp(Float(v / 100), 0.01, 1.0)
+                s.inspector.syncBrushParams()
+            }
+            addMetric(flowMetric, compact ? 66 : 96, tightAfter: true) { Double(s.settings.profile.flow) * 100 }
+
+            let pressureFlow = ActionButton("drop.halffull", tip: "压感控制流量", style: .subtleToggle) {
+                s.settings.profile.pressureFlowEnabled.toggle()
+                s.syncBrushUI()
+            }
+            addToggle(pressureFlow, 28, divider: true) { s.settings.profile.pressureFlowEnabled }
+
+            addPigmentToggle(compact ? 30 : 94)
+        } else if s.tool == .eraser {
+            let size = metric("笔尖", min: 1, max: 512, suffix: " px", log: true, decimals: 1) { v in
+                s.eraser.size = CGFloat(v)
+                s.stage.input.needsDisplay = true
+            }
+            addMetric(size, compact ? 72 : 110, tightAfter: true) { s.eraser.size }
+
+            let pressureSize = ActionButton("scribble.variable", tip: "压感控制大小", style: .subtleToggle) {
+                s.eraser.pressureSizeEnabled.toggle()
+                s.root.updateOptions()
+                s.stage.input.needsDisplay = true
+            }
+            addToggle(pressureSize, 28, divider: true) { s.eraser.pressureSizeEnabled }
+
+            let op = metric("不透明度", min: 1, max: 100, suffix: "%") { v in
+                s.eraser.opacity = Float(v / 100)
+            }
+            addMetric(op, compact ? 82 : 104, tightAfter: true) { Double(s.eraser.opacity) * 100 }
+
+            let pressureOpacity = ActionButton("circle.lefthalf.filled", tip: "压感控制不透明度", style: .subtleToggle) {
+                s.eraser.pressureOpacityEnabled.toggle()
+                s.root.updateOptions()
+            }
+            addToggle(pressureOpacity, 28, divider: true) { s.eraser.pressureOpacityEnabled }
+
+            let hardness = metric("硬度", min: 0, max: 100, suffix: "%") { v in
+                s.eraser.hardness = Float(v / 100)
+            }
+            hardness.slider.toolTip = "调整橡皮擦边缘的软硬"
+            addMetric(hardness, compact ? 66 : 96) { Double(s.eraser.hardness) * 100 }
+        } else if s.tool == .smudge {
+            let size = metric("笔尖", min: 1, max: 512, suffix: " px", log: true, decimals: 1) { v in
+                s.settings.size = CGFloat(v)
+                s.saveSize()
+                s.stage.input.needsDisplay = true
+            }
+            addMetric(size, compact ? 68 : 108) { s.settings.size }
+
+            let dither = ActionButton("circle.dotted", compact ? "" : "抖动", tip: "涂抹抖动 · 添加细颗粒，减轻 8 位色阶断层") {
+                s.settings.smudgeDither.toggle()
+                s.root.updateOptions()
+            }
+            addToggle(dither, compact ? 30 : 60, divider: true) { s.settings.smudgeDither }
+
+            let op = metric("不透明度", min: 1, max: 100, suffix: "%") { v in
+                s.settings.opacity = Float(v / 100)
+            }
+            addMetric(op, compact ? 82 : 100, divider: true) { Double(s.settings.opacity) * 100 }
+
+            addPigmentToggle(compact ? 30 : 92, divider: true)
+
+            let f = metric("融合", min: 1, max: 100, suffix: "%") { s.settings.strength = Float($0 / 100) }
+            f.slider.toolTip = "设定融合力度。手写笔轻压时柔和晕开，重压时增强融合。"
+            addMetric(f, compact ? 62 : 92) { Double(s.settings.strength) * 100 }
+
+            let lock = ActionButton(
+                s.settings.axisLock ? "lock" : "lock.open",
+                compact ? "" : "双轴锁定",
+                tip: "锁定时水平与垂直对称晕染，解除后可沿笔向拖带",
+                style: .subtleToggle
+            ) {
+                s.settings.axisLock.toggle()
+                s.root.updateOptions()
+            }
+            addToggle(lock, compact ? 30 : 94) { s.settings.axisLock }
+
+            if !s.settings.axisLock {
+                let drag = metric("拖带", min: 0, max: 100, suffix: "%") { s.settings.drag = Float($0 / 100) }
+                addMetric(drag, compact ? 62 : 92) { Double(s.settings.drag) * 100 }
+            }
+        } else if s.tool == .willow {
+            let mode = NSSegmentedControl(labels: ["铺色", "擦除"], trackingMode: .selectOne,
+                                          target: self, action: #selector(willowModeChanged(_:)))
+            Theme.configureSegments(mode, tabs: false)
+            mode.setAccessibilityLabel("柳叶笔模式")
+            mode.toolTip = "切换柳叶铺色和擦除 ⇧K"
+            add(mode, 104, divider: true)
+            update { mode.selectedSegment = (s.engine.willow?.mode ?? s.willowMode).rawValue }
+            let opacity = metric("不透明度", min: 0, max: 100, suffix: "%") {
+                s.willowOpacity = Float($0 / 100)
+            }
+            addMetric(opacity, compact ? 88 : 112, divider: true) { Double(s.willowOpacity) * 100 }
+            addPigmentToggle(compact ? 30 : 94)
+        } else if s.tool == .gradient {
+            let shape = NSSegmentedControl(labels: ["线性", "径向"], trackingMode: .selectOne,
+                                           target: self, action: #selector(gradientShapeChanged(_:)))
+            Theme.configureSegments(shape, tabs: false)
+            shape.setAccessibilityLabel("渐变形状")
+            add(shape, 102, divider: true)
+            update { shape.selectedSegment = s.gradient.shape.rawValue }
+
+            let opacity = metric("不透明度", min: 0, max: 100, suffix: "%") {
+                s.gradient.opacity = Float($0 / 100)
+            }
+            addMetric(opacity, compact ? 88 : 112, divider: true) { Double(s.gradient.opacity * 100) }
+
+            let reverse = ActionButton("arrow.left.arrow.right", compact ? "" : "反向", tip: "反转渐变顺序", style: .subtleToggle) {
+                s.gradient.reversed.toggle()
+                s.root.updateOptions()
+                s.inspector.syncGradient()
+            }
+            addToggle(reverse, compact ? 30 : 64) { s.gradient.reversed }
+            if !inInspector {
+                add(ActionButton("rectangle.split.3x1", compact ? "" : "编辑渐变", tip: "编辑渐变预设与色标") { s.showGradientPanel() },
+                    compact ? 30 : 84)
+            }
+        } else if s.tool == .bucket {
+            let tolerance = metric("容差", min: 0, max: 255) { s.settings.bucket.tolerance = Int($0) }
+            tolerance.slider.toolTip = "允许与点击位置有多少颜色差异"
+            addMetric(tolerance, compact ? 68 : 104, divider: true) { Double(s.settings.bucket.tolerance) }
+
+            let contiguous = ActionButton("square.dashed", compact ? "" : "连续", tip: "连续填充 · 仅填与点击处连通的颜色区域", style: .subtleToggle) {
+                s.settings.bucket.contiguous.toggle()
+                s.root.updateOptions()
+            }
+            addToggle(contiguous, compact ? 30 : 68) { s.settings.bucket.contiguous }
+
+            let reference = ActionButton("square.stack.3d.up", compact ? "" : "参考所有图层", tip: "用可见图层的合成结果识别边界，颜色填到当前图层", style: .subtleToggle) {
+                s.settings.bucket.sampleAllLayers.toggle()
+                s.root.updateOptions()
+            }
+            addToggle(reference, compact ? 30 : 112, divider: true) { s.settings.bucket.sampleAllLayers }
+
+            let expand = metric("扩展", min: 0, max: 8, suffix: " px") { s.settings.bucket.expand = Int($0) }
+            expand.slider.toolTip = "向边缘外扩，可补齐线稿边缘的白缝"
+            addMetric(expand, compact ? 66 : 90) { Double(s.settings.bucket.expand) }
+        } else if s.tool == .wand {
+            if !inInspector && s.stage.input.hasCommittedSelection { addInvertSelection(divider: true) }
+            let t = metric("容差", min: 0, max: 255) { s.settings.tolerance = Int($0) }
+            if !inInspector { wandToleranceMetric = t }
+            addMetric(t, compact ? 68 : 110, divider: true) { Double(s.settings.tolerance) }
+
+            let contiguous = ActionButton("square.dashed", compact ? "" : "连续", tip: "连续选取 · 仅选取与点击处相邻的颜色区域", style: .subtleToggle) {
+                s.settings.wandContiguous.toggle()
+                s.root.updateOptions()
+            }
+            addToggle(contiguous, compact ? 30 : 68) { s.settings.wandContiguous }
+
+            let allLayers = ActionButton("square.stack.3d.up", compact ? "" : "所有图层", tip: "取样所有可见图层合成结果", style: .subtleToggle) {
+                s.settings.wandSampleAllLayers.toggle()
+                s.root.updateOptions()
+            }
+            addToggle(allLayers, compact ? 30 : 88) { s.settings.wandSampleAllLayers }
+
+            let antiAlias = ActionButton("sparkles", compact ? "" : "平滑边缘", tip: "抗锯齿平滑选区边缘", style: .subtleToggle) {
+                s.settings.wandAntiAlias.toggle()
+                s.root.updateOptions()
+            }
+            addToggle(antiAlias, compact ? 30 : 88, divider: true) { s.settings.wandAntiAlias }
+
+            let feather = metric("羽化", min: 0, max: 32, suffix: " px") {
+                s.settings.wandFeather = Float($0)
+            }
+            addMetric(feather, compact ? 66 : 96) { Double(s.settings.wandFeather) }
+
+            let expand = metric("扩展", min: -16, max: 16, suffix: " px", signed: true) {
+                s.settings.wandExpand = Int($0.rounded())
+            }
+            addMetric(expand, compact ? 66 : 96) { Double(s.settings.wandExpand) }
+        } else if s.tool == .lasso {
+            let hintLabel = Theme.label("Shift 添加 · ⌥ 减去 · Shift+⌥ 相交", 11, color: inInspector ? Theme.secondary : Theme.chromeText)
+            if inInspector {
+                hintLabel.maximumNumberOfLines = 0
+                hintLabel.lineBreakMode = .byWordWrapping
+                hintLabel.cell?.wraps = true
+            }
+            let hintW = ceil(hintLabel.fittingSize.width) + 4
+            let hasSelection = s.stage.input.hasCommittedSelection
+            add(hintLabel, hintW, divider: hasSelection)
+            if hasSelection {
+                addInvertSelection()
+                add(ActionButton("xmark.circle", compact ? "" : "取消选择", tip: "取消选择 ⌘D") {
+                    s.clearSelection()
+                }, compact ? 30 : 82)
+            }
+        } else if [.move, .transform].contains(s.tool) {
+            let actions: [(String, String, () -> Void)] = [
+                (
+                    "arrow.left.and.right.righttriangle.left.righttriangle.right", "水平翻转",
+                    { s.engine.relativeTransform(scaleX: -1) }
+                ),
+                (
+                    "arrow.up.and.down.righttriangle.up.righttriangle.down", "垂直翻转",
+                    { s.engine.relativeTransform(scaleY: -1) }
+                ),
+                ("rotate.right", "旋转 90°", { s.engine.relativeTransform(angle: .pi / 2) }),
+                ("checkmark", "应用", { s.engine.applyTransform() }),
+                ("xmark", "取消", { s.engine.cancelTransform() }),
+            ]
+            for a in actions { add(ActionButton(a.0, a.1, tip: a.1, action: a.2), a.1.count > 2 ? 84 : 64) }
+        } else if s.tool == .picker {
+            let hintLabel = Theme.label("取样所有可见图层 · 拖动对比取色", 11, color: inInspector ? Theme.secondary : Theme.chromeText)
+            let hintW = ceil(hintLabel.fittingSize.width) + 4
+            add(hintLabel, hintW)
+        } else {
+            add(ActionButton("arrow.down.right.and.arrow.up.left", "适合窗口", tip: "适合窗口 ⌘0") { s.stage.fit() }, 92)
+            add(ActionButton("viewfinder", "100%", tip: "原始尺寸 ⌘1") { s.stage.setPixelZoom(1) }, 70)
+        }
+    }
+
+    @objc private func willowModeChanged(_ sender: NSSegmentedControl) {
+        if let mode = WillowMode(rawValue: sender.selectedSegment) { s.setWillowMode(mode) }
+    }
+
+    @objc private func gradientShapeChanged(_ sender: NSSegmentedControl) {
+        s.gradient.shape = GradientShape(rawValue: sender.selectedSegment) ?? .linear
+        syncOptionValues()
+    }
+
+    @objc private func openLibrary() { s.showBrushLibrary() }
+
+}
+
+private final class StudioSplitView: NSSplitView {
+    weak var dividerHandle: NSView?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let dividerHandle, !dividerHandle.isHidden,
+            dividerHandle.frame.contains(convert(point, from: superview))
+        {
+            return dividerHandle
+        }
+        return super.hitTest(point)
+    }
+}
+
+private final class InspectorTitlebarHeader: NSView {
+    let header: NSView
+    var contentWidth: CGFloat {
+        didSet { if contentWidth != oldValue { needsLayout = true } }
+    }
+
+    init(header: NSView, width: CGFloat, visibleWidth: CGFloat) {
+        self.header = header
+        contentWidth = width
+        super.init(frame: CGRect(x: 0, y: 0, width: visibleWidth, height: 24))
+        clipsToBounds = true
+        addSubview(header)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        header.frame = CGRect(x: 14, y: round(bounds.midY - 12), width: max(0, contentWidth - 28), height: 24)
+    }
+}
+
+private final class FullscreenInspectorSlide: NSAnimation {
+    var update: ((CGFloat, Bool) -> Void)?
+
+    override var currentProgress: NSAnimation.Progress {
+        didSet { update?(CGFloat(currentValue), currentProgress >= 1) }
+    }
+}
+
+final class StudioSplitViewController: NSSplitViewController {
+    static let inspectorAnimationDuration = 0.22
+
+    private struct FullscreenInspector {
+        let material: VisualSurface
+        let titlebarAccessory: NSTitlebarAccessoryViewController
+        var width: CGFloat
+        var reveal: CGFloat
+        var shown: Bool
+    }
+
+    private lazy var dividerHandle = InspectorDividerHandle(self)
+    private var fullscreenInspector: FullscreenInspector?
+    private var fullscreenSlide: FullscreenInspectorSlide?
+    var onDividerMove: ((CGFloat) -> Void)?
+
+    var inspectorShown: Bool {
+        if let fullscreenInspector { return fullscreenInspector.shown }
+        return splitViewItems.count == 2 && !splitViewItems[1].isCollapsed
+    }
+
+    var dividerPosition: CGFloat {
+        let content = splitViewItems[0].viewController.view
+        return splitView.convert(content.bounds, from: content).maxX - content.safeAreaInsets.right
+    }
+
+    var availableSplitWidth: CGFloat {
+        if #available(macOS 26.0, *), splitViewItems.first?.automaticallyAdjustsSafeAreaInsets == true {
+            return splitView.bounds.width
+        }
+        return splitView.bounds.width - splitView.dividerThickness
+    }
+
+    func installDividerHandle() {
+        splitView.addSubview(dividerHandle, positioned: .above, relativeTo: nil)
+        (splitView as? StudioSplitView)?.dividerHandle = dividerHandle
+        layoutDividerHandle()
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        layoutDividerHandle()
+    }
+
+    func layoutDividerHandle() {
+        guard let inspector = splitViewItems.last, splitViewItems.count == 2 else { return }
+        layoutFullscreenInspector()
+        dividerHandle.isHidden = !inspectorShown || fullscreenSlide != nil
+        guard !dividerHandle.isHidden else { return }
+        let topInset: CGFloat = 52
+        let frame = CGRect(x: dividerPosition - 4, y: splitView.isFlipped ? topInset : 0,
+                           width: 9, height: max(0, splitView.bounds.height - topInset))
+        if dividerHandle.frame != frame {
+            dividerHandle.frame = frame
+            splitView.window?.invalidateCursorRects(for: dividerHandle)
+        }
+        dividerHandle.setAccessibilityValue((fullscreenInspector?.width ?? inspector.viewController.view.frame.width).rounded())
+    }
+
+    func moveDivider(to position: CGFloat) {
+        guard inspectorShown, fullscreenSlide == nil else { return }
+        let inspector = splitViewItems[1]
+        let available = availableSplitWidth
+        let minPosition = max(splitViewItems[0].minimumThickness, available - inspector.maximumThickness)
+        let maxPosition = max(minPosition, available - inspector.minimumThickness)
+        let target = clamp(position, minPosition, maxPosition)
+        if fullscreenInspector != nil {
+            fullscreenInspector?.width = available - target
+            layoutDividerHandle()
+        } else {
+            splitView.setPosition(target, ofDividerAt: 0)
+        }
+        onDividerMove?(available - target)
+    }
+
+    func beginFullscreenInspector(_ pane: Inspector, shown: Bool, width: CGFloat) {
+        guard fullscreenInspector == nil, splitViewItems.count == 2, let window = splitView.window else { return }
+        let item = splitViewItems[1]
+        let width = clamp(width, item.minimumThickness, item.maximumThickness)
+        let material = VisualSurface(material: .sidebar)
+        material.isHidden = !shown
+        let titlebarAccessory = NSTitlebarAccessoryViewController()
+        titlebarAccessory.view = InspectorTitlebarHeader(
+            header: pane.sectionHeaderView, width: width, visibleWidth: shown ? width : 0)
+        titlebarAccessory.layoutAttribute = .right
+        // In native fullscreen, AppKit paints this inspector's titlebar background on the leading edge.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            item.animator().isCollapsed = true
+        }
+        fullscreenInspector = FullscreenInspector(
+            material: material, titlebarAccessory: titlebarAccessory, width: width, reveal: shown ? 1 : 0, shown: shown)
+        window.addTitlebarAccessoryViewController(titlebarAccessory)
+        splitView.addSubview(material, positioned: .below, relativeTo: dividerHandle)
+        material.addSubview(pane)
+        pane.frame = material.bounds
+        layoutDividerHandle()
+    }
+
+    @discardableResult
+    func endFullscreenInspector(_ pane: Inspector) -> Bool {
+        guard let fullscreenInspector else { return false }
+        stopFullscreenSlide()
+        let item = splitViewItems[1]
+        let host = item.viewController.view
+        self.fullscreenInspector = nil
+        setFullscreenInspectorInset(0)
+        pane.restoreSectionHeader()
+        if let window = splitView.window,
+           let index = window.titlebarAccessoryViewControllers.firstIndex(where: { $0 === fullscreenInspector.titlebarAccessory }) {
+            window.removeTitlebarAccessoryViewController(at: index)
+        }
+        fullscreenInspector.material.removeFromSuperview()
+        host.addSubview(pane)
+        pane.frame = host.bounds
+        item.isCollapsed = false
+        splitView.layoutSubtreeIfNeeded()
+        moveDivider(to: availableSplitWidth - fullscreenInspector.width)
+        item.isCollapsed = !fullscreenInspector.shown
+        layoutDividerHandle()
+        return true
+    }
+
+    func setFullscreenInspectorShown(_ shown: Bool, animated: Bool, completion: @escaping () -> Void) -> Bool {
+        guard let fullscreenInspector else { return false }
+        stopFullscreenSlide()
+        let start = fullscreenInspector.reveal
+        let end: CGFloat = shown ? 1 : 0
+        self.fullscreenInspector?.shown = shown
+        guard animated, start != end else {
+            self.fullscreenInspector?.reveal = end
+            layoutDividerHandle()
+            completion()
+            return true
+        }
+
+        let duration = max(0.08, Self.inspectorAnimationDuration * Double(abs(end - start)))
+        let slide = FullscreenInspectorSlide(duration: duration, animationCurve: .easeInOut)
+        slide.animationBlockingMode = .nonblocking
+        slide.frameRate = 60
+        slide.update = { [weak self] progress, finished in
+            guard let self else { return }
+            self.fullscreenInspector?.reveal = finished ? end : start + (end - start) * progress
+            if finished { self.fullscreenSlide = nil }
+            self.layoutDividerHandle()
+            if finished { completion() }
+        }
+        fullscreenSlide = slide
+        layoutDividerHandle()
+        slide.start()
+        return true
+    }
+
+    private func stopFullscreenSlide() {
+        fullscreenSlide?.update = nil
+        fullscreenSlide?.stop()
+        fullscreenSlide = nil
+    }
+
+    private func layoutFullscreenInspector() {
+        guard let fullscreenInspector else { return }
+        let material = fullscreenInspector.material
+        let bounds = splitView.bounds
+        let paneWidth = fullscreenInspector.width
+        let width = paneWidth * clamp(fullscreenInspector.reveal, 0, 1)
+        let hidden = width == 0
+        let frame = CGRect(x: bounds.maxX - width, y: bounds.minY, width: paneWidth, height: bounds.height)
+        if material.frame != frame { material.frame = frame }
+        if material.isHidden != hidden { material.isHidden = hidden }
+        setFullscreenInspectorInset(width)
+        if let inset = fullscreenInspector.titlebarAccessory.view as? InspectorTitlebarHeader {
+            inset.contentWidth = paneWidth
+            inset.isHidden = hidden
+            if inset.frame.width != width {
+                inset.setFrameSize(CGSize(width: width, height: inset.frame.height))
+            }
+        }
+    }
+
+    private func setFullscreenInspectorInset(_ width: CGFloat) {
+        let content = splitViewItems[0].viewController.view
+        var insets = content.additionalSafeAreaInsets
+        guard insets.right != width else { return }
+        insets.right = width
+        content.additionalSafeAreaInsets = insets
+        content.needsLayout = true
+    }
+}
+
+private final class InspectorDividerHandle: NSView {
+    private unowned let controller: StudioSplitViewController
+    private var dragOrigin: (mouseX: CGFloat, dividerX: CGFloat)?
+
+    init(_ controller: StudioSplitViewController) {
+        self.controller = controller
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.splitter)
+        setAccessibilityLabel("检查器宽度")
+        toolTip = "拖动调整检查器宽度"
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if #available(macOS 15.0, *) {
+            addCursorRect(bounds, cursor: .columnResize)
+        } else {
+            addCursorRect(bounds, cursor: .resizeLeftRight)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragOrigin = (event.locationInWindow.x, controller.dividerPosition)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let dragOrigin else { return }
+        controller.moveDivider(to: dragOrigin.dividerX + event.locationInWindow.x - dragOrigin.mouseX)
+    }
+
+    override func mouseUp(with event: NSEvent) { dragOrigin = nil }
+
+    override func accessibilityPerformIncrement() -> Bool {
+        controller.moveDivider(to: controller.dividerPosition - 16)
+        return true
+    }
+
+    override func accessibilityPerformDecrement() -> Bool {
+        controller.moveDivider(to: controller.dividerPosition + 16)
+        return true
+    }
+}
+
+private final class ManagedPaintingSave {
+    let painting: Painting
+    let project: UUID
+    let group = DispatchGroup()
+    private(set) var result: Result<Void, Error>?
+
+    init(_ painting: Painting, id: UUID, library: ProjectLibrary, gpu: GPU, queue: DispatchQueue) {
+        self.painting = painting
+        project = id
+        let url = library.projectURL(for: id)
+        let thumb = library.thumbURL(for: id)
+        queue.async(group: group) {
+            self.result = Result {
+                try ProjectLibrary.writePainting(painting, gpu: gpu, to: url, thumbnail: thumb)
+            }
+        }
+    }
+}
+
+final class Studio: NSObject, NSWindowDelegate {
+    private struct InspectorVisibilityChange {
+        let id = UUID()
+        let shown: Bool
+        var completions: [() -> Void]
+        var layoutFinished = false
+    }
+
+    let engine: Engine
+    let workspaceDefaults: UserDefaults
+    let presetStore: BrushPresetStore
+    var workspaceState: WorkspaceState { didSet { scheduleWorkspaceSave() } }
+    var pendingWorkspaceSave: DispatchWorkItem?
+    var settings = BrushSettings() { didSet { scheduleWorkspaceSave() } }
+    var tool = Tool.brush
+    var background = InkColor(hex: 0xffffff) { didSet { scheduleWorkspaceSave() } }
+    lazy var panels = StudioPanels(self)
+    var paintingColors: (foreground: InkColor, background: InkColor)?
+    private var maskColors = (foreground: InkColor(hex: 0), background: InkColor(hex: 0xffffff))
+    var gradient = GradientSettings()
+    private(set) var willowMode = WillowMode.fill
+    var willowOpacity: Float = 1
+    private(set) var fillTool = Tool.bucket
+    var gradientStops: [GradientStop] {
+        gradient.customStops ?? gradient.preset.stops(foreground: settings.color, background: background)
+    }
+    var colorGradient: ColorGradient {
+        let stops = gradientStops.map { stop -> GradientStop in
+            guard engine.doc.editingMask else { return stop }
+            return GradientStop(position: stop.position, color: stop.color.grayscale, opacity: stop.opacity)
+        }
+        return ColorGradient(stops: stops, reversed: gradient.reversed)
+    }
+    var sizes = Dictionary(uniqueKeysWithValues: Brush.allCases.map { ($0, $0.defaultSize) })
+    var smudgeSize: CGFloat = 94
+    var recent: [InkColor] = []
+    let selectionQueue = DispatchQueue(label: "studio.inkstone.selection", qos: .userInitiated)
+    var projectURL: URL?, sourceName: String?, selectionID = UUID()
+    private var messageID = UUID()
+    weak var gallery: GalleryController?
+    var library: ProjectLibrary?
+    var libraryProjectID: UUID?
+    private let saveQueue = DispatchQueue(label: "studio.inkstone.painting-save", qos: .userInitiated)
+    private var activeSave: ManagedPaintingSave?
+    private var queuedSave: Painting?
+    private var pressureSource: DispatchSourceMemoryPressure?
+    private var isReturningToGallery = false
+    private var lastHasSelection = false
+    private var bucketFillPending = false
+
+    lazy var stage = CanvasStage(self)
+    lazy var inspector = Inspector(self)
+    lazy var root = Workspace(self)
+    let splitController = StudioSplitViewController()
+    let contentItem: NSSplitViewItem
+    let inspectorItem: NSSplitViewItem
+    private var inspectorVisibilityChange: InspectorVisibilityChange?
+    private var windowedInspectorAnimation: UUID?
+    private var isChangingFullscreen = false
+    private var splitResizeObserver: NSObjectProtocol?
+    lazy var documentToolbar = DocumentToolbar(self)
+    lazy var colorPopover = ColorStudioPopover(self)
+    var window: NSWindow!
+    var inspectorShown: Bool { inspectorVisibilityChange?.shown ?? splitController.inspectorShown }
+
+    init(_ gpu: GPU, defaults: UserDefaults = .standard) {
+        workspaceDefaults = defaults
+        presetStore = BrushPresetStore(defaults: defaults)
+        workspaceState = WorkspaceState.load(from: defaults)
+        engine = Engine(gpu)
+        let contentVC = NSViewController()
+        let inspectorVC = NSViewController()
+        contentItem = NSSplitViewItem(viewController: contentVC)
+        inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorVC)
+        super.init()
+        let preset = selectedPreset
+        workspaceState.currentBrush = preset.id
+        (workspaceState.edits[preset.id] ?? preset.recipe).apply(to: &settings)
+        sizes[settings.brush] = settings.size
+        settings.color = workspaceState.foreground
+        background = workspaceState.background
+        recent = Array(workspaceState.history.prefix(10))
+        let splitView = StudioSplitView()
+        splitView.isVertical = true
+        splitController.splitView = splitView
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in
+            self?.engine.releaseRenderCaches()
+            self?.engine.trimUndoMemory(underPressure: true)
+            self?.library?.discardThumbnailCaches()
+        }
+        pressureSource = pressure
+        pressure.resume()
+    }
+
+    deinit {
+        pressureSource?.cancel()
+        if let splitResizeObserver {
+            NotificationCenter.default.removeObserver(splitResizeObserver)
+        }
+    }
+
+    func show() {
+        if window == nil {
+            let maxFrame = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1380, height: 900)
+            let sz = CGSize(width: min(1376, maxFrame.width - 28), height: min(910, maxFrame.height - 36))
+            window = NSWindow(
+                contentRect: CGRect(origin: .zero, size: sz),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                backing: .buffered, defer: false)
+            window.minSize = CGSize(width: 850, height: 650)
+            window.toolbarStyle = .unified
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            documentToolbar.attach(to: window)
+            window.tabbingMode = .disallowed
+            window.backgroundColor = Theme.ink
+            window.isReleasedWhenClosed = false
+            window.acceptsMouseMovedEvents = true
+
+            contentItem.viewController.view = root
+            contentItem.minimumThickness = 402
+            contentItem.allowsFullHeightLayout = true
+            if #available(macOS 26.0, *) {
+                contentItem.automaticallyAdjustsSafeAreaInsets = true
+            }
+            contentItem.titlebarSeparatorStyle = .none
+            contentItem.holdingPriority = .defaultLow
+
+            let inspectorHost = NSView()
+            inspector.autoresizingMask = [.width, .height]
+            inspector.frame = inspectorHost.bounds
+            inspectorHost.addSubview(inspector)
+            inspectorItem.viewController.view = inspectorHost
+            inspectorItem.minimumThickness = 252
+            inspectorItem.maximumThickness = 410
+            inspectorItem.canCollapse = true
+            inspectorItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
+            inspectorItem.allowsFullHeightLayout = true
+            inspectorItem.titlebarSeparatorStyle = .none
+            // Yield to AppKit's divider drag, while holding width when the window itself resizes.
+            inspectorItem.holdingPriority = NSLayoutConstraint.Priority(rawValue: contentItem.holdingPriority.rawValue + 1)
+
+            splitController.splitView.dividerStyle = .thin
+            splitController.splitView.arrangesAllSubviews = false
+            splitController.addSplitViewItem(contentItem)
+            splitController.addSplitViewItem(inspectorItem)
+
+            window.contentViewController = splitController
+            window.delegate = self
+            window.setFrame(CGRect(origin: window.frame.origin, size: sz), display: false)
+            window.layoutIfNeeded()
+            splitController.moveDivider(to: splitController.availableSplitWidth - clamp(workspaceState.sidebarWidth, 252, 410))
+            window.layoutIfNeeded()
+            inspectorItem.isCollapsed = !workspaceState.sidebarVisible
+            splitController.onDividerMove = { [weak self] width in
+                self?.workspaceState.sidebarWidth = width
+            }
+            splitController.installDividerHandle()
+            window.center()
+
+            splitResizeObserver = NotificationCenter.default.addObserver(
+                forName: NSSplitView.didResizeSubviewsNotification,
+                object: splitController.splitView,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.root.needsLayout = true
+                self.inspector.needsLayout = true
+                self.splitController.layoutDividerHandle()
+                self.scheduleWorkspaceSave()
+            }
+
+            engine.onCanvas = { [weak self] in self?.stage.redraw() }
+            engine.onState = { [weak self] in self?.stateChanged() }
+            engine.onMessage = { [weak self] text in self?.note(text) }
+        }
+
+        inspector.toolDidChange()
+        root.updateOptions()
+        stateChanged()
+        window.makeKeyAndOrderFront(nil)
+        panels.restore()
+        window.makeFirstResponder(stage.input)
+        stage.fit()
+    }
+
+    var name: String {
+        if let pid = libraryProjectID, let title = library?.project(pid)?.title {
+            return title
+        }
+        return sourceName ?? projectURL?.deletingPathExtension().lastPathComponent ?? "未命名画布"
+    }
+
+    func stateChanged() {
+        guard window != nil else { return }
+        selectionID = UUID()
+        if engine.doc.editingMask && paintingColors == nil {
+            paintingColors = (settings.color, background)
+            (settings.color, background) = maskColors
+            inspector.syncGradient()
+        } else if !engine.doc.editingMask, let saved = paintingColors {
+            maskColors = (settings.color, background)
+            paintingColors = nil
+            (settings.color, background) = saved
+            inspector.syncGradient()
+        }
+        root.pair.needsDisplay = true
+        if colorPopover.isShown { colorPopover.sync() }
+        window.title = name
+        window.subtitle = "\(engine.doc.width) × \(engine.doc.height) px · \(engine.doc.dpi) DPI · \(engine.doc.colorSpace.title)"
+        window.representedURL = libraryProjectID == nil ? projectURL : nil
+        window.isDocumentEdited = engine.edited
+        documentToolbar.refreshState()
+        stage.syncMetalColorSpace()
+        inspector.refresh()
+        let hasSelection = stage.input.hasCommittedSelection
+        if tool.hasSelectionCommands && hasSelection != lastHasSelection {
+            root.updateOptions()
+        }
+        lastHasSelection = hasSelection
+        updateStatus()
+        stage.updateAntsAnimation()
+    }
+
+    func updateStatus() {
+        guard window?.contentView != nil else { return }
+        let name = engine.doc.layers[engine.doc.active]?.info.name ?? ""
+        stage.updateHUD(layerName: engine.doc.editingMask ? name + " · 蒙版" : name)
+    }
+
+    func invertSelection() {
+        stage.input.cancelGesture()
+        let inverted = engine.mask?.inverted(engine.gpu)
+            ?? PixelMask([], engine.doc.width, engine.doc.height, engine.gpu, in: .zero, outside: 255)
+        engine.applySelection(inverted)
+    }
+
+    func clearSelection() {
+        stage.input.cancelGesture()
+        engine.setSelection(nil)
+    }
+
+    func note(_ text: String) {
+        guard window != nil else { return }
+        let id = UUID()
+        messageID = id
+        stage.showMessage(text)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+            guard self?.messageID == id else { return }
+            self?.stage.showMessage(nil)
+        }
+    }
+
+    func saveSize() {
+        if tool == .brush {
+            sizes[settings.brush] = settings.size
+        } else if tool == .smudge {
+            smudgeSize = settings.size
+        }
+    }
+
+    func strokeSettings(for tool: Tool) -> BrushSettings {
+        tool == .eraser ? eraser.applying(to: settings) : settings
+    }
+
+    func setWillowMode(_ mode: WillowMode) {
+        if tool != .willow { use(.willow) }
+        if mode != willowMode { stage.input.cancelWillowContact() }
+        willowMode = mode
+        root.updateOptions()
+        window?.makeFirstResponder(stage.input)
+    }
+
+    func use(_ t: Tool) {
+        stage.input.endContact()
+        if t != tool { _ = stage.input.cancelGradient() }
+        if engine.floating != nil && t != .transform && t != .move { engine.applyTransform() }
+        saveSize()
+        if tool == .bucket && t != .bucket { selectionID = UUID() }
+        let previousTool = tool
+        if previousTool == .brush && t != .brush { stashBrush() }
+        tool = t
+        if t.isFillTool { fillTool = t }
+        if t == .brush {
+            if previousTool != .brush {
+                (workspaceState.edits[workspaceState.currentBrush] ?? selectedPreset.recipe).apply(to: &settings)
+            }
+        } else if t == .smudge {
+            settings.size = smudgeSize
+        }
+        if previousTool != t { inspector.toolDidChange() }
+        if t == .transform { _ = engine.startTransform() }
+        root.updateOptions()
+        if (previousTool == .brush) != (t == .brush) { inspector.syncBrushParams() }
+        stage.input.updatePointer()
+        stage.input.needsDisplay = true
+        updateStatus()
+        window?.makeFirstResponder(stage.input)
+    }
+
+    func choose(_ b: Brush) {
+        selectPreset(BrushCatalog.factoryPreset(for: b))
+    }
+
+    func toggleInspector() {
+        guard let window, window.isVisible else { return }
+        window.makeFirstResponder(stage.input)
+        setInspectorShown(!inspectorShown)
+    }
+
+    func setInspectorShown(_ shown: Bool, completion: (() -> Void)? = nil) {
+        guard inspectorShown != shown else {
+            guard let completion else { return }
+            if inspectorVisibilityChange != nil {
+                inspectorVisibilityChange?.completions.append(completion)
+            } else if isChangingFullscreen {
+                inspectorVisibilityChange = InspectorVisibilityChange(
+                    shown: shown, completions: [completion], layoutFinished: true)
+            } else {
+                completion()
+            }
+            return
+        }
+        if !shown, inspectorVisibilityChange == nil {
+            workspaceState.sidebarWidth = clamp(
+                splitController.availableSplitWidth - splitController.dividerPosition, 252, 410)
+        }
+        let change = InspectorVisibilityChange(shown: shown, completions: completion.map { [$0] } ?? [])
+        inspectorVisibilityChange = change
+        workspaceState.sidebarVisible = shown
+        if shown && colorPopover.isShown { colorPopover.close() }
+        let id = change.id
+        let finish: () -> Void = { [weak self] in self?.finishInspectorLayout(id) }
+        if splitController.setFullscreenInspectorShown(shown, animated: shouldAnimateInspector, completion: finish) {
+            return
+        }
+        if shouldAnimateInspector {
+            DispatchQueue.main.async { [weak self] in self?.applyWindowedInspectorChange(id) }
+        } else {
+            applyWindowedInspectorChange(id)
+        }
+    }
+
+    private var shouldAnimateInspector: Bool {
+        window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private func applyWindowedInspectorChange(_ id: UUID) {
+        guard windowedInspectorAnimation == nil, let change = inspectorVisibilityChange, change.id == id,
+              !change.layoutFinished else { return }
+        let collapsed = !change.shown
+        if inspectorItem.isCollapsed == collapsed {
+            finishInspectorLayout(id)
+            return
+        }
+        if !shouldAnimateInspector {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                inspectorItem.animator().isCollapsed = collapsed
+            }
+            window?.layoutIfNeeded()
+            finishInspectorLayout(id)
+            return
+        }
+        // AppKit can apply the previous collapse after a competing animator request returns.
+        windowedInspectorAnimation = id
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = StudioSplitViewController.inspectorAnimationDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            inspectorItem.animator().isCollapsed = collapsed
+        } completionHandler: { [weak self] in
+            guard let self, windowedInspectorAnimation == id else { return }
+            windowedInspectorAnimation = nil
+            if let next = inspectorVisibilityChange?.id, next != id {
+                applyWindowedInspectorChange(next)
+            } else {
+                finishInspectorLayout(id)
+            }
+        }
+    }
+
+    private func finishInspectorLayout(_ id: UUID) {
+        guard inspectorVisibilityChange?.id == id else { return }
+        inspectorVisibilityChange?.layoutFinished = true
+        deliverInspectorCompletions()
+    }
+
+    private func deliverInspectorCompletions() {
+        guard !isChangingFullscreen, let change = inspectorVisibilityChange, change.layoutFinished else { return }
+        inspectorVisibilityChange = nil
+        for completion in change.completions { completion() }
+    }
+
+    func showBrushParameters() {
+        guard window?.isVisible == true else { return }
+        if tool != .brush { use(.brush) }
+        if panels.reveal(.parameters) {
+            panels.windows[.parameters]?.makeKey()
+            inspector.brushParamsView.focusTipControl()
+            return
+        }
+        inspector.showBrushParameters()
+        setInspectorShown(true) { [weak self] in
+            guard let self, tool == .brush else { return }
+            let parameters = inspector.brushParamsView
+            guard parameters.window === window, !parameters.isHiddenOrHasHiddenAncestor else { return }
+            parameters.focusTipControl()
+        }
+    }
+
+    func showBrushLibrary() {
+        guard window?.isVisible == true else { return }
+        if panels.windows[.library] != nil {
+            panels.windows[.library]?.makeKeyAndOrderFront(nil)
+        } else if inspectorShown {
+            inspector.selectLower(library: true)
+        } else {
+            panels.detach(.library)
+            panels.windows[.library]?.makeKey()
+        }
+        inspector.library.window?.makeFirstResponder(inspector.library.table)
+    }
+
+    func showGradientPanel() {
+        if tool != .gradient { use(.gradient) }
+        inspector.selectTab(1)
+        setInspectorShown(true)
+    }
+
+    func applyGradientMap() {
+        _ = stage.input.cancelGradient()
+        if !engine.applyGradient(colorGradient, operation: .map, opacity: gradient.opacity) {
+            note("请选择包含像素的绘画图层，并确认渐变和不透明度")
+        }
+    }
+
+    func openColorStudio(relativeTo view: NSView? = nil) {
+        if panels.reveal(.color) { return }
+        if inspectorShown {
+            inspector.selectTab(0)
+            window?.makeFirstResponder(inspector.picker)
+        } else {
+            if colorPopover.isShown {
+                colorPopover.close()
+            } else {
+                let anchor = view ?? root.pair
+                colorPopover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxX)
+            }
+        }
+    }
+
+    func syncBrushUI() {
+        root.updateOptions()
+        inspector.syncBrushParams()
+        stage.input.needsDisplay = true
+    }
+
+    func setColor(_ c: InkColor, remember: Bool = true) {
+        settings.color = engine.doc.editingMask ? c.grayscale : c
+        inspector.picker.sync()
+        inspector.syncGradient()
+        if colorPopover.isShown { colorPopover.sync() }
+        root.pair.needsDisplay = true
+        if remember { rememberColor() }
+    }
+
+    func rememberColor() {
+        recent.removeAll { $0 == settings.color }
+        recent.insert(settings.color, at: 0)
+        recent = Array(recent.prefix(10))
+        inspector.picker.sync()
+        if colorPopover.isShown { colorPopover.sync() }
+    }
+
+    func swapColors() {
+        let old = settings.color
+        setColor(background)
+        background = old
+        inspector.picker.sync()
+        inspector.syncGradient()
+        if colorPopover.isShown { colorPopover.sync() }
+        root.pair.needsDisplay = true
+    }
+
+    func colorPanel() {
+        let p = NSColorPanel.shared
+        p.setTarget(self)
+        p.setAction(#selector(systemColor))
+        p.color = settings.color.ns
+        p.showsAlpha = false
+        p.isContinuous = true
+        p.orderFront(nil)
+    }
+
+    @objc func systemColor(_ sender: NSColorPanel) { setColor(InkColor(sender.color)) }
+
+    func key(_ event: NSEvent) -> Bool {
+        guard let ch = event.charactersIgnoringModifiers?.lowercased() else { return false }
+        if event.modifierFlags.intersection([.command, .control]).isEmpty {
+            if event.keyCode == 49 {
+                stage.input.spaceHeld = true
+                stage.input.updatePointer()
+                stage.input.needsDisplay = true
+                return true
+            }
+            if event.keyCode == 53 {
+                if stage.input.cancelWillowContact() { return true }
+                if stage.input.cancelRotation() { return true }
+                if stage.input.cancelGradient() { return true }
+                stage.input.cancelGesture()
+                if tool == .bucket && bucketFillPending {
+                    selectionID = UUID()
+                    return true
+                }
+                if engine.floating != nil {
+                    engine.cancelTransform()
+                } else if engine.mask != nil {
+                    engine.setSelection(nil)
+                }
+                return true
+            }
+            if [36, 76].contains(event.keyCode), engine.floating != nil {
+                engine.applyTransform()
+                return true
+            }
+            if [51, 117].contains(event.keyCode) {
+                if event.modifierFlags.contains(.option) {
+                    engine.editPixels(fill: settings.color)
+                } else {
+                    engine.clearPixels()
+                }
+                return true
+            }
+            if let n = Int(ch), (0...9).contains(n) {
+                let opacity: Float = n == 0 ? 1 : Float(n) / 10
+                switch tool {
+                case .willow: willowOpacity = opacity
+                case .eraser: eraser.opacity = opacity
+                default: settings.opacity = opacity
+                }
+                root.updateOptions()
+                if tool == .brush { inspector.refreshBrushPreview() }
+                return true
+            }
+            let leftBracket = ch == "[" || ch == "【" || ch == "［"
+            let rightBracket = ch == "]" || ch == "】" || ch == "］"
+            if event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.option),
+                leftBracket || rightBracket || ch == "{" || ch == "}"
+            {
+                let step: Float = leftBracket || ch == "{" ? -0.05 : 0.05
+                if tool == .eraser {
+                    eraser.hardness = clamp(eraser.hardness + step, 0, 1)
+                    root.updateOptions()
+                    note("橡皮擦硬度 \(Int((eraser.hardness * 100).rounded()))%")
+                    return true
+                }
+                guard tool == .brush else { return true }
+                let hardness = clamp(settings.profile.hardness + step, 0, 1)
+                if hardness != settings.profile.hardness {
+                    settings.profile.hardness = hardness
+                    syncBrushUI()
+                }
+                note("笔刷硬度 \(Int((hardness * 100).rounded()))%")
+                return true
+            }
+            if leftBracket || rightBracket {
+                if tool == .willow { return true }
+                let sizeFactor: CGFloat = pow(2, 1.0 / 8)
+                let current = tool == .eraser ? eraser.size : settings.size
+                let size = clamp(rightBracket ? current * sizeFactor : current / sizeFactor, 1, 512)
+                if tool == .eraser {
+                    eraser.size = size
+                } else {
+                    settings.size = size
+                    saveSize()
+                }
+                root.updateOptions()
+                if tool == .brush { inspector.refreshBrushPreview() }
+                stage.input.needsDisplay = true
+                return true
+            }
+            if ch == "x" {
+                swapColors()
+                return true
+            }
+            if ch == "d" {
+                background = InkColor(hex: 0xffffff)
+                setColor(InkColor(hex: 0))
+                return true
+            }
+            if ch == "f" {
+                if event.modifierFlags.contains(.shift) {
+                    stage.flipVertical()
+                } else {
+                    stage.flipHorizontal()
+                }
+                return true
+            }
+            if ch == "," {
+                stage.rotateBy(-.pi / 12)
+                return true
+            }
+            if ch == "." {
+                stage.rotateBy(.pi / 12)
+                return true
+            }
+            if ch == "\\" {
+                stage.resetViewOrientation()
+                return true
+            }
+            if ch == "k", event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.option) {
+                if !event.isARepeat { setWillowMode(willowMode == .fill ? .erase : .fill) }
+                return true
+            }
+            if ch == "g", !event.modifierFlags.contains(.option) {
+                if event.modifierFlags.contains(.shift) {
+                    use(fillTool == .bucket ? .gradient : .bucket)
+                } else {
+                    use(fillTool)
+                }
+                return true
+            }
+            if let t = Tool.allCases.first(where: { !$0.isFillTool && $0.key.lowercased() == ch }) {
+                use(t)
+                return true
+            }
+            if [123, 124, 125, 126].contains(event.keyCode), [Tool.move, .transform].contains(tool),
+                engine.startTransform(), let f = engine.floating
+            {
+                let n: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+                let delta = [
+                    123: CGPoint(x: -n, y: 0), 124: CGPoint(x: n, y: 0), 125: CGPoint(x: 0, y: n),
+                    126: CGPoint(x: 0, y: -n),
+                ][Int(event.keyCode)]!
+                engine.setTransform(f.transform.concatenating(CGAffineTransform(translationX: delta.x, y: delta.y)))
+                if tool == .move { engine.applyTransform() }
+                return true
+            }
+        }
+        return false
+    }
+
+    func bucketFill(at point: CGPoint) {
+        guard engine.doc.bounds.contains(point), engine.stroke == nil, engine.floating == nil else { return }
+        let layer = engine.doc.active
+        guard let target = engine.doc.layers[layer], (target.info.kind == .paint || engine.doc.editingMask), engine.doc.isVisible(layer) else {
+            note("请选择可见的绘画图层")
+            return
+        }
+        if !engine.doc.editingMask && target.info.alphaLock && target.tiles.isEmpty { return }
+        guard !bucketFillPending else {
+            note("正在填充")
+            return
+        }
+
+        let options = settings.bucket
+        let readPixels = engine.wandSourceReader(sampleAllLayers: options.sampleAllLayers)
+        let width = engine.doc.width, height = engine.doc.height
+        let x = Int(point.x), y = Int(point.y)
+        let revision = engine.doc.revision
+        let selection = engine.mask
+        let color = settings.color
+        let request = UUID()
+        selectionID = request
+        bucketFillPending = true
+        selectionQueue.async { [weak self] in
+            let result = Result { () throws -> [UInt8]? in
+                let region = PixelMask.wand(try readPixels(), width, height, x, y, options: options)
+                let coverage = PixelMask.combine(selection, region, .intersect)
+                return coverage.contains(where: { $0 != 0 }) ? coverage : nil
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.bucketFillPending = false
+                guard self.selectionID == request, self.engine.doc.revision == revision,
+                      self.engine.doc.active == layer, self.engine.mask === selection,
+                      self.engine.stroke == nil, self.engine.floating == nil
+                else { return }
+                do {
+                    if let coverage = try result.get() { self.engine.fillBucket(coverage, color: color) }
+                } catch {
+                    self.note(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func wand(at p: CGPoint, op: MaskOp) {
+        let opts = WandOptions(
+            tolerance: settings.tolerance,
+            contiguous: settings.wandContiguous,
+            sampleAllLayers: settings.wandSampleAllLayers,
+            antiAlias: settings.wandAntiAlias,
+            feather: settings.wandFeather,
+            expand: settings.wandExpand
+        )
+        let readPixels = engine.wandSourceReader(sampleAllLayers: opts.sampleAllLayers)
+        let w = engine.doc.width
+        let h = engine.doc.height
+        let x = clamp(Int(p.x), 0, max(0, w - 1))
+        let y = clamp(Int(p.y), 0, max(0, h - 1))
+        selectAsync(op) { PixelMask.wand(try readPixels(), w, h, x, y, options: opts) }
+    }
+
+    func lasso(_ points: [CGPoint], op: MaskOp) {
+        guard points.count >= 3 else { return }
+        let extents = points.reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: .zero)) }
+        let intersection = extents.integral.intersection(engine.doc.bounds)
+        let region = intersection.isNull ? .zero : intersection
+        let local = points.map { CGPoint(x: $0.x - region.minX, y: $0.y - region.minY) }
+        selectAsync(op, in: region) { PixelMask.lasso(local, Int(region.width), Int(region.height)) }
+    }
+
+    private func selectAsync(_ op: MaskOp, in region: CGRect? = nil, _ compute: @escaping () throws -> [UInt8]) {
+        let token = UUID()
+        let rev = engine.doc.revision
+        let old = engine.mask
+        selectionID = token
+        selectionQueue.async { [weak self] in
+            let result = Result { try compute() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.selectionID == token, self.engine.doc.revision == rev, self.engine.mask === old,
+                    self.engine.stroke == nil
+                else { return }
+                do { self.engine.setSelection(try result.get(), op, in: region) }
+                catch { self.note(error.localizedDescription) }
+            }
+        }
+    }
+
+    func rename(_ id: UUID) {
+        guard let l = engine.doc.layers[id] else { return }
+        let alert = NSAlert()
+        alert.messageText = "重命名图层"
+        let f = NSTextField(string: l.info.name)
+        f.frame.size = CGSize(width: 260, height: 25)
+        alert.accessoryView = f
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = f
+        if alert.runModal() == .alertFirstButtonReturn, !f.stringValue.trimmingCharacters(in: .whitespaces).isEmpty {
+            engine.attribute(id, "重命名图层") { $0.name = f.stringValue }
+        }
+    }
+
+    func updateDocumentName(_ value: String) throws {
+        let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { throw InkError("请输入作品名称。") }
+        guard title != name else { return }
+
+        if let id = libraryProjectID, let library {
+            try library.renameProject(id: id, title: title)
+            sourceName = title
+            gallery?.reload()
+        } else if let oldURL = projectURL {
+            guard title != ".", title != "..", !title.contains("/"), !title.contains(":") else {
+                throw InkError("名称不能包含斜杠或冒号，也不能是点或两个点。")
+            }
+            let newURL = oldURL.deletingLastPathComponent()
+                .appendingPathComponent(title)
+                .appendingPathExtension(oldURL.pathExtension)
+            if newURL != oldURL {
+                try FileManager.default.moveItem(at: oldURL, to: newURL)
+                projectURL = newURL
+                NSDocumentController.shared.noteNewRecentDocumentURL(newURL)
+            }
+            sourceName = nil
+        } else {
+            sourceName = title
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        stage.input.cancelGesture()
+        engine.previewBlend(nil)
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        isChangingFullscreen = true
+        if #available(macOS 26.0, *) {
+            windowedInspectorAnimation = nil
+            splitController.beginFullscreenInspector(inspector, shown: inspectorShown, width: workspaceState.sidebarWidth)
+            if let id = inspectorVisibilityChange?.id { finishInspectorLayout(id) }
+        }
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        finishFullscreenTransition()
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        restoreWindowedInspector()
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        isChangingFullscreen = true
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        restoreWindowedInspector()
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        finishFullscreenTransition()
+    }
+
+    private func restoreWindowedInspector() {
+        if splitController.endFullscreenInspector(inspector), let id = inspectorVisibilityChange?.id {
+            finishInspectorLayout(id)
+        }
+        finishFullscreenTransition()
+    }
+
+    private func finishFullscreenTransition() {
+        isChangingFullscreen = false
+        deliverInspectorCompletions()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if libraryProjectID != nil {
+            return saveManagedProjectIfNeeded()
+        }
+        return canLeave()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        flushWorkspace()
+        panels.hideForGallery()
+        releaseClosedPainting()
+        let terminating = (NSApp.delegate as? Application)?.isTerminating ?? false
+        if !terminating && !isReturningToGallery, let gallery {
+            gallery.show()
+        }
+    }
+
+    func canLeave() -> Bool {
+        stage.input.endContact()
+        if engine.floating != nil { engine.applyTransform() }
+        guard engine.edited else { return true }
+        let a = NSAlert()
+        a.messageText = "保存“" + name + "”的更改？"
+        a.addButton(withTitle: "保存")
+        a.addButton(withTitle: "取消")
+        a.addButton(withTitle: "放弃更改")
+        let r = a.runModal()
+        if r == .alertThirdButtonReturn { return true }
+        if r == .alertFirstButtonReturn { return writeProject(forcePanel: projectURL == nil && libraryProjectID == nil) }
+        return false
+    }
+
+    @discardableResult
+    func saveManagedProjectIfNeeded() -> Bool {
+        stage.input.endContact()
+        if engine.floating != nil { engine.applyTransform() }
+        guard let pid = libraryProjectID, let lib = library else { return true }
+        queuedSave = nil
+        if let job = activeSave {
+            do { try finishSave(job, library: lib) } catch {
+                alert(error)
+                return false
+            }
+        }
+        if !engine.edited {
+            let url = lib.thumbURL(for: pid)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                ProjectLibrary.writePreview(engine.doc, gpu: engine.gpu, to: url)
+            }
+            return true
+        }
+        do {
+            try lib.saveProject(id: pid, painting: engine.doc, gpu: engine.gpu)
+            engine.savedRevision = engine.doc.revision
+            stateChanged()
+            return true
+        } catch {
+            alert(error)
+            return false
+        }
+    }
+
+    func openLibraryProject(_ project: LibraryProject) {
+        guard let lib = library else { return }
+        if libraryProjectID != nil {
+            guard saveManagedProjectIfNeeded() else { return }
+        } else if window?.isVisible == true {
+            guard canLeave() else { return }
+        }
+
+        do {
+            let painting = try lib.loadPainting(id: project.id, gpu: engine.gpu)
+            libraryProjectID = project.id
+            projectURL = lib.projectURL(for: project.id)
+            sourceName = project.title
+            engine.replace(painting, saved: true)
+            show()
+            stage.resetViewOrientation()
+            stage.fit()
+            use(.brush)
+            stateChanged()
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(stage.input)
+        } catch {
+            alert(error)
+        }
+    }
+
+    func returnToGallery() {
+        stage.input.endContact()
+        if engine.floating != nil { engine.applyTransform() }
+        if libraryProjectID != nil {
+            guard saveManagedProjectIfNeeded() else { return }
+        } else if window?.isVisible == true {
+            guard canLeave() else { return }
+        }
+
+        if gallery == nil {
+            let lib = library ?? ProjectLibrary()
+            library = lib
+            let g = GalleryController(library: lib, studio: self, gpu: engine.gpu)
+            gallery = g
+            if let appDelegate = NSApp.delegate as? Application {
+                appDelegate.library = lib
+                appDelegate.gallery = g
+            }
+        }
+
+        flushWorkspace()
+        panels.hideForGallery()
+        isReturningToGallery = true
+        window?.orderOut(nil)
+        isReturningToGallery = false
+        releaseClosedPainting()
+        gallery?.show()
+    }
+
+    private func releaseClosedPainting() {
+        guard libraryProjectID != nil, !engine.edited, activeSave == nil else {
+            engine.releaseRenderCaches()
+            return
+        }
+        libraryProjectID = nil
+        projectURL = nil
+        sourceName = nil
+        engine.replace(.blank(1, 1))
+    }
+
+    func openVaultSettings() {
+        let lib = library ?? ProjectLibrary()
+        library = lib
+        let host = NSApp.keyWindow ?? (window?.isVisible == true ? window : gallery?.window)
+        lib.vault.promptManageSettings(over: host)
+    }
+
+    func fresh() {
+        showNewCanvasSheet()
+    }
+
+    func showNewCanvasSheet(inStackID: UUID? = nil) {
+        let hostWindow: NSWindow? =
+            (gallery?.window?.isKeyWindow == true)
+            ? gallery?.window
+            : (window?.isVisible == true ? window : gallery?.window)
+
+        let sheet = NewCanvasSheetController(mode: .create, initial: CanvasSpec()) { [weak self] spec in
+            guard let self else { return }
+            if let lib = self.library {
+                if self.libraryProjectID != nil {
+                    guard self.saveManagedProjectIfNeeded() else { return }
+                } else if self.window?.isVisible == true {
+                    guard self.canLeave() else { return }
+                }
+                do {
+                    let painting = Painting.blank(
+                        spec.width, spec.height,
+                        paper: spec.paper,
+                        colorSpace: spec.colorSpace,
+                        dpi: spec.dpi
+                    )
+                    let project = try lib.createProject(
+                        title: spec.title,
+                        painting: painting,
+                        gpu: self.engine.gpu,
+                        stackID: inStackID
+                    )
+                    self.gallery?.reload()
+                    self.gallery?.window?.orderOut(nil)
+                    self.openLibraryProject(project)
+                } catch {
+                    self.alert(error)
+                }
+            } else {
+                guard self.canLeave() else { return }
+                self.libraryProjectID = nil
+                self.projectURL = nil
+                self.sourceName = spec.title
+                self.engine.replace(
+                    .blank(spec.width, spec.height, paper: spec.paper, colorSpace: spec.colorSpace, dpi: spec.dpi),
+                    saved: false
+                )
+                self.show()
+                self.stage.resetViewOrientation()
+                self.stage.fit()
+                self.use(.brush)
+            }
+        }
+        sheet.present(over: hostWindow)
+    }
+
+    func showCanvasPropertiesSheet() {
+        guard window != nil else { return }
+        let hasPaper = engine.doc.layers.values.contains { $0.info.kind == .paper }
+        let currentSpec = CanvasSpec(
+            title: name,
+            width: engine.doc.width,
+            height: engine.doc.height,
+            dpi: engine.doc.dpi,
+            colorSpace: engine.doc.colorSpace,
+            paper: hasPaper
+        )
+
+        let sheet = NewCanvasSheetController(mode: .editProperties, initial: currentSpec) { [weak self] spec in
+            guard let self else { return }
+            let oldW = self.engine.doc.width
+            let oldH = self.engine.doc.height
+            let dimensionsChanged = (oldW != spec.width || oldH != spec.height)
+
+            if spec.title != currentSpec.title {
+                do { try self.updateDocumentName(spec.title) }
+                catch {
+                    self.alert(error)
+                    return
+                }
+            }
+
+            if dimensionsChanged && self.engine.mask != nil {
+                self.engine.setSelection(nil)
+            }
+
+            self.engine.change("画布属性") { doc in
+                doc.width = spec.width
+                doc.height = spec.height
+                doc.dpi = spec.dpi
+                doc.colorSpace = spec.colorSpace
+
+                if dimensionsChanged {
+                    let newBounds = doc.bounds
+                    let cb = self.engine.gpu.command()
+                    var didBlit = false
+                    for id in Array(doc.layers.keys) {
+                        guard var layer = doc.layers[id] else { continue }
+                        func crop(_ tiles: [TileKey: MTLTexture], base: MTLTexture) -> [TileKey: MTLTexture] {
+                            var updatedTiles: [TileKey: MTLTexture] = [:]
+                            for (key, tex) in tiles {
+                                let keep = key.rect.intersection(newBounds)
+                                guard !keep.isNull, keep.width > 0, keep.height > 0 else { continue }
+                                if keep.width < CGFloat(tileSide) || keep.height < CGFloat(tileSide),
+                                   spec.width < oldW || spec.height < oldH
+                                {
+                                    let fresh = self.engine.gpu.texture()
+                                    self.engine.gpu.copy(base, fresh, cb)
+                                    self.engine.gpu.copy(tex, fresh, cb, from: .zero, to: .zero, size: keep.size)
+                                    updatedTiles[key] = fresh
+                                    didBlit = true
+                                } else {
+                                    updatedTiles[key] = tex
+                                }
+                            }
+                            return updatedTiles
+                        }
+                        layer.tiles = crop(layer.tiles, base: self.engine.gpu.empty)
+                        if var plane = layer.layerMask {
+                            plane.tiles = crop(plane.tiles, base: plane.base)
+                            layer.layerMask = plane
+                        }
+                        layer.contentID = UUID()
+                        doc.layers[id] = layer
+                    }
+                    if didBlit {
+                        cb.commit()
+                        cb.waitUntilCompleted()
+                    }
+                }
+
+                let existingPapers = doc.layers.values.filter { $0.info.kind == .paper }.map(\.info.id)
+                if spec.paper && existingPapers.isEmpty {
+                    let paperLayer = Layer(info: LayerInfo(name: "纸张", kind: .paper))
+                    doc.layers[paperLayer.info.id] = paperLayer
+                    doc.roots.insert(paperLayer.info.id, at: 0)
+                } else if !spec.paper && !existingPapers.isEmpty {
+                    let removeSet = Set(existingPapers)
+                    doc.roots.removeAll { removeSet.contains($0) }
+                    for id in Array(doc.layers.keys) {
+                        doc.layers[id]?.info.children.removeAll { removeSet.contains($0) }
+                    }
+                    for pid in removeSet {
+                        doc.layers.removeValue(forKey: pid)
+                    }
+                    if removeSet.contains(doc.active) {
+                        if let firstPaint = doc.layers.values.first(where: { $0.info.kind == .paint })?.info.id {
+                            doc.active = firstPaint
+                        } else {
+                            let blank = Layer(info: LayerInfo(name: "图层 1", kind: .paint))
+                            doc.layers[blank.info.id] = blank
+                            doc.roots.append(blank.info.id)
+                            doc.active = blank.info.id
+                        }
+                    }
+                }
+            }
+
+            if dimensionsChanged {
+                self.stage.fit()
+            }
+            self.stage.syncMetalColorSpace()
+            self.stateChanged()
+            self.note("画布属性已更新")
+        }
+        sheet.present(over: window)
+    }
+
+    func openPanel() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [
+            UTType(filenameExtension: "inkstone") ?? .data,
+            UTType("com.adobe.photoshop-image") ?? UTType(filenameExtension: "psd") ?? .data,
+            .png,
+            .jpeg,
+            .tiff,
+            .heic,
+        ]
+        if p.runModal() == .OK, let u = p.url { open(u) }
+    }
+
+    func open(_ u: URL) {
+        if let lib = library {
+            if libraryProjectID != nil {
+                guard saveManagedProjectIfNeeded() else { return }
+            } else if window?.isVisible == true {
+                guard canLeave() else { return }
+            }
+            do {
+                let project = try lib.importFile(u, gpu: engine.gpu)
+                gallery?.reload()
+                gallery?.window?.orderOut(nil)
+                openLibraryProject(project)
+                NSDocumentController.shared.noteNewRecentDocumentURL(u)
+            } catch {
+                alert(error)
+            }
+            return
+        }
+
+        do {
+            let project = u.pathExtension.lowercased() == "inkstone"
+            let d = try project ? PaintingFile.load(u, engine.gpu) : PaintingFile.importImage(u, engine.gpu)
+            guard canLeave() else { return }
+            libraryProjectID = nil
+            projectURL = project ? u : nil
+            sourceName = project ? nil : u.deletingPathExtension().lastPathComponent
+            engine.replace(d, saved: project)
+            show()
+            stage.resetViewOrientation()
+            stage.fit()
+            use(.brush)
+            NSDocumentController.shared.noteNewRecentDocumentURL(u)
+        } catch { alert(error) }
+    }
+
+    func save() {
+        guard let id = libraryProjectID, let library else {
+            _ = writeProject(forcePanel: false)
+            return
+        }
+        stage.input.endContact()
+        if engine.floating != nil { engine.applyTransform() }
+        if let activeSave {
+            let alreadySaving = activeSave.painting.revision == engine.doc.revision && activeSave.painting.active == engine.doc.active
+            queuedSave = alreadySaving ? nil : engine.doc
+        } else {
+            startSave(engine.doc, id: id, library: library)
+        }
+    }
+
+    private func startSave(_ painting: Painting, id: UUID, library: ProjectLibrary) {
+        let job = ManagedPaintingSave(painting, id: id, library: library, gpu: engine.gpu, queue: saveQueue)
+        activeSave = job
+        job.group.notify(queue: .main) { [weak self] in
+            guard let self, self.activeSave === job else { return }
+            let next = self.queuedSave
+            self.queuedSave = nil
+            do {
+                try self.finishSave(job, library: library)
+                if next == nil { self.note("画稿已保存") }
+            } catch { self.alert(error) }
+            if let next, self.libraryProjectID == id, self.activeSave == nil {
+                self.startSave(next, id: id, library: library)
+            }
+        }
+    }
+
+    private func finishSave(_ job: ManagedPaintingSave, library: ProjectLibrary) throws {
+        job.group.wait()
+        activeSave = nil
+        do {
+            try job.result!.get()
+            try library.finishSave(id: job.project, painting: job.painting)
+            if libraryProjectID == job.project { engine.savedRevision = job.painting.revision }
+        } catch {
+            // The document may have reached disk before the preview or library index failed.
+            if libraryProjectID == job.project { engine.savedRevision = UUID() }
+            throw error
+        }
+        if window != nil {
+            window.isDocumentEdited = engine.edited
+            documentToolbar.refreshState()
+        }
+        if gallery?.window?.isVisible == true { gallery?.reload() }
+    }
+
+    @discardableResult func writeProject(forcePanel: Bool) -> Bool {
+        stage.input.endContact()
+        if engine.floating != nil { engine.applyTransform() }
+
+        if let pid = libraryProjectID, let lib = library, !forcePanel {
+            do {
+                queuedSave = nil
+                if let job = activeSave { try finishSave(job, library: lib) }
+                try lib.saveProject(id: pid, painting: engine.doc, gpu: engine.gpu)
+                engine.savedRevision = engine.doc.revision
+                stateChanged()
+                gallery?.reload()
+                note("画稿已保存")
+                return true
+            } catch {
+                alert(error)
+                return false
+            }
+        }
+
+        var url = forcePanel ? nil : projectURL
+        if url == nil || forcePanel {
+            let p = NSSavePanel()
+            p.allowedContentTypes = [UTType(filenameExtension: "inkstone") ?? .data]
+            p.nameFieldStringValue = name + ".inkstone"
+            guard p.runModal() == .OK else { return false }
+            url = p.url
+        }
+        guard let u = url else { return false }
+        do {
+            engine.gpu.sync()
+            try PaintingFile.save(engine.doc, engine.gpu, to: u)
+            if libraryProjectID == nil {
+                projectURL = u
+                engine.savedRevision = engine.doc.revision
+                stateChanged()
+                NSDocumentController.shared.noteNewRecentDocumentURL(u)
+            }
+            note("画稿已保存")
+            return true
+        } catch {
+            alert(error)
+            return false
+        }
+    }
+
+    func exportPNG() {
+        exportDialog()
+    }
+
+    func exportDialog() {
+        stage.input.endContact()
+        if engine.floating != nil { engine.applyTransform() }
+        let host = window?.isVisible == true ? window : gallery?.window
+        InkstoneExportDialog.present(defaultName: name, over: host) { [weak self] url, format, quality in
+            guard let self else { return }
+            self.stage.input.endContact()
+            if self.engine.floating != nil { self.engine.applyTransform() }
+            let snapshot = self.engine.doc
+            PaintingFile.enqueueExport(gpu: self.engine.gpu, format: format, quality: quality, to: url,
+                                       document: { snapshot }) { [weak self] error in
+                if let error { self?.alert(error) }
+                else { self?.note("\(format.title) 已导出") }
+            }
+        }
+    }
+
+    func alert(_ e: Error) { NSAlert(error: e).runModal() }
+}
