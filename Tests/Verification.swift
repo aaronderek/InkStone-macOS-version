@@ -2459,6 +2459,10 @@ func runVerification() throws {
         try verifyPanelCursor(gpu)
         return
     }
+    if CommandLine.arguments.contains("--recovery") {
+        _ = try runRecoveryVerification(gpu)
+        return
+    }
     if CommandLine.arguments.contains("--workspace") {
         try verifyPanelWorkspace(gpu)
         return
@@ -2587,6 +2591,7 @@ func runVerification() throws {
     try testPSDImport(gpu, &c)
     try testColorSpaceAndExport(gpu, &c)
     try testLibraryAndVault(gpu, &c)
+    c.count += try runRecoveryVerification(gpu)
     try testAboutCredits(&c)
     try benchmark(gpu)
     print("PASS:", c.count, "checks")

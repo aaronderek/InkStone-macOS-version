@@ -176,6 +176,10 @@ final class Engine {
     var onCanvas: (() -> Void)?
     var onState: (() -> Void)?
     var onMessage: ((String) -> Void)?
+    var onGPUError: ((GPUCommandFailure) -> Void)?
+    private(set) var lastGPUError: GPUCommandFailure?
+    private var gpuErrorObserverID: UUID?
+    private var lastGPUErrorNotice: (message: String, time: TimeInterval)?
     var past: [HistoryEntry] = [], future: [HistoryEntry] = []
     lazy var undoArchiveStore = UndoArchiveStore()
     var undoArchiveBusy = false
@@ -199,6 +203,43 @@ final class Engine {
         self.gpu = gpu
         doc = Painting.blank(width, height)
         savedRevision = doc.revision
+        gpuErrorObserverID = gpu.addCommandErrorObserver { [weak self] failure in
+            self?.handleGPUCommandFailure(failure)
+        }
+    }
+    deinit {
+        if let id = gpuErrorObserverID {
+            gpu.removeCommandErrorObserver(id)
+        }
+    }
+    func clearGPUErrorState() {
+        lastGPUError = nil
+        lastGPUErrorNotice = nil
+    }
+    private func handleGPUCommandFailure(_ failure: GPUCommandFailure) {
+        lastGPUError = failure
+        var rolledBack = false
+        if let activeStroke = stroke {
+            doc = activeStroke.before.doc
+            mask = activeStroke.before.mask
+            stroke = nil
+            rolledBack = true
+        }
+        if willow != nil {
+            willow = nil
+            rolledBack = true
+        }
+        blendPreview = nil
+        releaseRenderCaches()
+        invalidate()
+        if rolledBack { onState?() }
+        onGPUError?(failure)
+        let message = failure.localizedDescription
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastGPUErrorNotice?.message != message || now - (lastGPUErrorNotice?.time ?? 0) >= 0.3 {
+            lastGPUErrorNotice = (message, now)
+            onMessage?(message)
+        }
     }
     var snapshot: Snapshot { Snapshot(doc: doc, mask: mask) }
     var edited: Bool { savedRevision != doc.revision || stroke != nil }
@@ -371,7 +412,7 @@ final class Engine {
             encode(batch, s, cb, smudgeRegions: &smudgeRegions)
         }
         if !smudgeRegions.isEmpty { resolveSmudge(smudgeRegions, s, cb) }
-        cb.commit()
+        gpu.commit(cb, label: s.tool.title)
         onCanvas?()
     }
     private func smudgeTile(_ key: TileKey, _ s: Stroke, _ cb: MTLCommandBuffer, writable: Bool) -> MTLTexture {
@@ -756,9 +797,7 @@ final class Engine {
     private func readMergedBackground() throws -> UInt32 {
         let fence = gpu.command()
         updateGround(fence)
-        fence.commit()
-        fence.waitUntilCompleted()
-        if let error = fence.error { throw error }
+        try gpu.commitAndWait(fence, label: "读取画布背景")
         var pixel: UInt32 = 0
         ground!.getBytes(&pixel, bytesPerRow: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0)
         return pixel
@@ -800,9 +839,7 @@ final class Engine {
                     pending.append((x, tile))
                 }
                 guard let command else { return }
-                command.commit()
-                command.waitUntilCompleted()
-                if let error = command.error { throw error }
+                try gpu.commitAndWait(command, label: "合成画布像素")
                 for (x, tile) in pending {
                     read(tile, at: x)
                     let key = TileKey(x: x, y: tileY)
@@ -864,8 +901,12 @@ final class Engine {
         } else {
             tile = cache[key] ?? ground!
         }
-        cb.commit()
-        cb.waitUntilCompleted()
+        do {
+            try gpu.commitAndWait(cb, label: "吸管取色")
+        } catch {
+            dirty.insert(key)
+            return nil
+        }
         var c = (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
         tile.getBytes(&c, bytesPerRow: 4, from: MTLRegionMake2D(x % tileSide, y % tileSide, 1, 1), mipmapLevel: 0)
         guard c.3 > 0 else { return nil }
@@ -934,8 +975,11 @@ final class Engine {
         } else {
             list = layer.tiles
         }
-        cb.commit()
-        cb.waitUntilCompleted()
+        do {
+            try gpu.commitAndWait(cb, label: "载入图层透明度")
+        } catch {
+            return
+        }
         if let defaultGroup {
             var pixel: UInt32 = 0
             defaultGroup.getBytes(&pixel, bytesPerRow: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0)
