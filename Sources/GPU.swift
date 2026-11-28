@@ -7,6 +7,20 @@ struct InkError: LocalizedError {
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
 }
+
+struct GPUCommandFailure: LocalizedError {
+    let label: String
+    let status: MTLCommandBufferStatus
+    let underlying: Error?
+
+    var errorDescription: String? {
+        let operation = label.isEmpty ? "图形命令" : label
+        if let detail = underlying?.localizedDescription, !detail.isEmpty {
+            return "图形渲染出现异常（\(operation)）：\(detail)。可继续绘制或使用“另存为”保存当前画稿。"
+        }
+        return "图形渲染出现异常（\(operation)）。可继续绘制或使用“另存为”保存当前画稿。"
+    }
+}
 struct RegionGPU {
     var area: SIMD4<UInt32>
     var origin: SIMD4<Int32>
@@ -52,6 +66,12 @@ final class GPU {
     let paper: MTLTexture
     let fullMask: MTLTexture
     private let supportsNonUniformThreadgroups: Bool
+    private let commandStateLock = NSLock()
+    private var commandErrorObservers: [UUID: (GPUCommandFailure) -> Void] = [:]
+    private var lastCommandFailureValue: GPUCommandFailure?
+    #if INKSTONE_VERIFICATION
+    private var injectedCommandFailures: [Error] = []
+    #endif
     init() throws {
         guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else {
             throw InkError("当前设备无法使用 Metal。")
@@ -101,7 +121,9 @@ final class GPU {
         fill(fullMask, V4(repeating: 1), cb)
         cb.commit()
         cb.waitUntilCompleted()
-        if let e = cb.error { throw e }
+        if cb.status == .error || cb.error != nil {
+            throw GPUCommandFailure(label: "初始化基础纹理", status: cb.status, underlying: cb.error)
+        }
     }
     private static func textureDescriptor(_ w: Int, _ h: Int, _ fmt: MTLPixelFormat, _ render: Bool = false)
         -> MTLTextureDescriptor {
@@ -135,10 +157,118 @@ final class GPU {
         Self.makeTexture(device, w, h, fmt, render)
     }
     func command() -> MTLCommandBuffer { queue.makeCommandBuffer()! }
-    func sync() {
+
+    var lastCommandFailure: GPUCommandFailure? {
+        commandStateLock.lock()
+        defer { commandStateLock.unlock() }
+        return lastCommandFailureValue
+    }
+
+    func clearLastCommandFailure() {
+        commandStateLock.lock()
+        lastCommandFailureValue = nil
+        commandStateLock.unlock()
+    }
+
+    @discardableResult
+    func addCommandErrorObserver(_ observer: @escaping (GPUCommandFailure) -> Void) -> UUID {
+        let id = UUID()
+        commandStateLock.lock()
+        commandErrorObservers[id] = observer
+        commandStateLock.unlock()
+        return id
+    }
+
+    func removeCommandErrorObserver(_ id: UUID) {
+        commandStateLock.lock()
+        commandErrorObservers.removeValue(forKey: id)
+        commandStateLock.unlock()
+    }
+
+    #if INKSTONE_VERIFICATION
+    func injectNextCommandFailure(_ error: Error = InkError("模拟 Metal 命令缓冲执行失败")) {
+        commandStateLock.lock()
+        injectedCommandFailures.append(error)
+        commandStateLock.unlock()
+    }
+
+    func clearInjectedCommandFailures() {
+        commandStateLock.lock()
+        injectedCommandFailures.removeAll()
+        commandStateLock.unlock()
+    }
+    #endif
+
+    private func consumeInjectedFailure() -> Error? {
+        #if INKSTONE_VERIFICATION
+        commandStateLock.lock()
+        defer { commandStateLock.unlock() }
+        return injectedCommandFailures.isEmpty ? nil : injectedCommandFailures.removeFirst()
+        #else
+        return nil
+        #endif
+    }
+
+    private func inspectCommandFailure(_ cb: MTLCommandBuffer, injected: Error?, label: String?) -> GPUCommandFailure? {
+        guard injected != nil || cb.status == .error || cb.error != nil else { return nil }
+        return GPUCommandFailure(
+            label: label ?? cb.label ?? "",
+            status: injected != nil ? .error : cb.status,
+            underlying: injected ?? cb.error
+        )
+    }
+
+    private func notifyCommandFailure(_ failure: GPUCommandFailure) {
+        commandStateLock.lock()
+        lastCommandFailureValue = failure
+        let observers = Array(commandErrorObservers.values)
+        commandStateLock.unlock()
+        guard !observers.isEmpty else { return }
+        if Thread.isMainThread {
+            for observer in observers { observer(failure) }
+        } else {
+            DispatchQueue.main.async {
+                for observer in observers { observer(failure) }
+            }
+        }
+    }
+
+    func commit(_ cb: MTLCommandBuffer, label: String? = nil, completion: ((Bool) -> Void)? = nil) {
+        if let label, cb.label == nil { cb.label = label }
+        let injected = consumeInjectedFailure()
+        cb.addCompletedHandler { [weak self] completed in
+            guard let self else {
+                completion?(injected == nil && completed.status != .error && completed.error == nil)
+                return
+            }
+            if let failure = self.inspectCommandFailure(completed, injected: injected, label: label) {
+                self.notifyCommandFailure(failure)
+                completion?(false)
+            } else {
+                completion?(true)
+            }
+        }
+        cb.commit()
+    }
+
+    func commitAndWait(_ cb: MTLCommandBuffer, label: String? = nil) throws {
+        if let label, cb.label == nil { cb.label = label }
+        let injected = consumeInjectedFailure()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let failure = inspectCommandFailure(cb, injected: injected, label: label) {
+            notifyCommandFailure(failure)
+            throw failure
+        }
+    }
+
+    func syncChecked() throws {
         let c = command()
-        c.commit()
-        c.waitUntilCompleted()
+        try commitAndWait(c, label: "GPU 同步")
+    }
+
+    func sync() {
+        try? syncChecked()
     }
     func bindSelection(_ mask: PixelMask?, to encoder: MTLComputeCommandEncoder, textureIndex: Int) {
         var mapping = mask?.textureMapping ?? SIMD4<Int32>(0, 0, 255, 0)

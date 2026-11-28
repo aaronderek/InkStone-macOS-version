@@ -27,6 +27,8 @@ final class Application: NSObject, NSApplicationDelegate {
             if let u = pendingURL {
                 pendingURL = nil
                 s.open(u)
+            } else {
+                s.promptForPendingRecoveryIfNeeded()
             }
             if #available(macOS 14.0, *) {
                 NSApp.activate()

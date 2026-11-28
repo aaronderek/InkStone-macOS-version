@@ -344,7 +344,7 @@ extension PaintingFile {
         var encoder = TileEncoder(reusable: (try? reusablePayloads(at: url)) ?? [:])
         let cols = (doc.width + tileSide - 1) / tileSide
         let rows = (doc.height + tileSide - 1) / tileSide
-        gpu.sync()
+        try gpu.syncChecked()
         for (i, layer) in layers.enumerated() {
             func writeTiles(_ tiles: [TileKey: MTLTexture], plane: Int) throws {
                 for (key, tile) in tiles {

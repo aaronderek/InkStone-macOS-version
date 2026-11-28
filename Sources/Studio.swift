@@ -1098,6 +1098,10 @@ final class Studio: NSObject, NSWindowDelegate {
     private let saveQueue = DispatchQueue(label: "studio.inkstone.painting-save", qos: .userInitiated)
     private var activeSave: ManagedPaintingSave?
     private var queuedSave: Painting?
+    var hasActiveManagedSave: Bool { activeSave != nil }
+    let recoveryStore: RecoveryStore
+    var untitledDocumentID = UUID()
+    var recoveryTimer: Timer?
     private var pressureSource: DispatchSourceMemoryPressure?
     private var isReturningToGallery = false
     private var lastHasSelection = false
@@ -1129,16 +1133,20 @@ final class Studio: NSObject, NSWindowDelegate {
     var window: NSWindow!
     var inspectorShown: Bool { inspectorVisibilityChange?.shown ?? splitController.inspectorShown }
 
-    init(_ gpu: GPU, defaults: UserDefaults = .standard) {
+    init(_ gpu: GPU, defaults: UserDefaults = .standard, recoveryStore: RecoveryStore? = nil) {
         workspaceDefaults = defaults
         presetStore = BrushPresetStore(defaults: defaults)
         workspaceState = WorkspaceState.load(from: defaults)
+        self.recoveryStore = recoveryStore ?? RecoveryStore()
         engine = Engine(gpu)
         let contentVC = NSViewController()
         let inspectorVC = NSViewController()
         contentItem = NSSplitViewItem(viewController: contentVC)
         inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorVC)
         super.init()
+        self.recoveryStore.onFailure = { [weak self] text in self?.note(text) }
+        engine.onGPUError = { [weak self] failure in self?.handleGPUFailure(failure) }
+        self.recoveryStore.activateDocument(currentRecoveryDescriptor)
         let preset = selectedPreset
         workspaceState.currentBrush = preset.id
         (workspaceState.edits[preset.id] ?? preset.recipe).apply(to: &settings)
@@ -1160,6 +1168,7 @@ final class Studio: NSObject, NSWindowDelegate {
     }
 
     deinit {
+        recoveryTimer?.invalidate()
         pressureSource?.cancel()
         if let splitResizeObserver {
             NotificationCenter.default.removeObserver(splitResizeObserver)
@@ -1245,6 +1254,7 @@ final class Studio: NSObject, NSWindowDelegate {
         inspector.toolDidChange()
         root.updateOptions()
         stateChanged()
+        startRecoveryTimer()
         window.makeKeyAndOrderFront(nil)
         panels.restore()
         window.makeFirstResponder(stage.input)
@@ -1259,6 +1269,7 @@ final class Studio: NSObject, NSWindowDelegate {
     }
 
     func stateChanged() {
+        syncRecoveryCleanState()
         guard window != nil else { return }
         selectionID = UUID()
         if engine.doc.editingMask && paintingColors == nil {
@@ -1833,7 +1844,9 @@ final class Studio: NSObject, NSWindowDelegate {
                 .appendingPathExtension(oldURL.pathExtension)
             if newURL != oldURL {
                 try FileManager.default.moveItem(at: oldURL, to: newURL)
+                recoveryStore.clearActiveDocument()
                 projectURL = newURL
+                recoveryStore.activateDocument(currentRecoveryDescriptor)
                 NSDocumentController.shared.noteNewRecentDocumentURL(newURL)
             }
             sourceName = nil
@@ -1915,7 +1928,10 @@ final class Studio: NSObject, NSWindowDelegate {
         a.addButton(withTitle: "取消")
         a.addButton(withTitle: "放弃更改")
         let r = a.runModal()
-        if r == .alertThirdButtonReturn { return true }
+        if r == .alertThirdButtonReturn {
+            recoveryStore.clearActiveDocument()
+            return true
+        }
         if r == .alertFirstButtonReturn { return writeProject(forcePanel: projectURL == nil && libraryProjectID == nil) }
         return false
     }
@@ -1942,6 +1958,7 @@ final class Studio: NSObject, NSWindowDelegate {
         do {
             try lib.saveProject(id: pid, painting: engine.doc, gpu: engine.gpu)
             engine.savedRevision = engine.doc.revision
+            recoveryStore.clearActiveDocument()
             stateChanged()
             return true
         } catch {
@@ -1964,6 +1981,7 @@ final class Studio: NSObject, NSWindowDelegate {
             projectURL = lib.projectURL(for: project.id)
             sourceName = project.title
             engine.replace(painting, saved: true)
+            recoveryStore.activateDocument(currentRecoveryDescriptor)
             show()
             stage.resetViewOrientation()
             stage.fit()
@@ -2007,13 +2025,17 @@ final class Studio: NSObject, NSWindowDelegate {
 
     private func releaseClosedPainting() {
         guard libraryProjectID != nil, !engine.edited, activeSave == nil else {
+            if !engine.edited { recoveryStore.clearActiveDocument() }
             engine.releaseRenderCaches()
             return
         }
+        recoveryStore.clearActiveDocument()
         libraryProjectID = nil
         projectURL = nil
         sourceName = nil
+        untitledDocumentID = UUID()
         engine.replace(.blank(1, 1))
+        recoveryStore.activateDocument(currentRecoveryDescriptor)
     }
 
     func openVaultSettings() {
@@ -2065,10 +2087,12 @@ final class Studio: NSObject, NSWindowDelegate {
                 self.libraryProjectID = nil
                 self.projectURL = nil
                 self.sourceName = spec.title
+                self.untitledDocumentID = UUID()
                 self.engine.replace(
                     .blank(spec.width, spec.height, paper: spec.paper, colorSpace: spec.colorSpace, dpi: spec.dpi),
                     saved: false
                 )
+                self.recoveryStore.activateDocument(self.currentRecoveryDescriptor)
                 self.show()
                 self.stage.resetViewOrientation()
                 self.stage.fit()
@@ -2148,8 +2172,7 @@ final class Studio: NSObject, NSWindowDelegate {
                         doc.layers[id] = layer
                     }
                     if didBlit {
-                        cb.commit()
-                        cb.waitUntilCompleted()
+                        try? self.engine.gpu.commitAndWait(cb, label: "调整画布尺寸")
                     }
                 }
 
@@ -2231,7 +2254,9 @@ final class Studio: NSObject, NSWindowDelegate {
             libraryProjectID = nil
             projectURL = project ? u : nil
             sourceName = project ? nil : u.deletingPathExtension().lastPathComponent
+            if !project { untitledDocumentID = UUID() }
             engine.replace(d, saved: project)
+            recoveryStore.activateDocument(currentRecoveryDescriptor)
             show()
             stage.resetViewOrientation()
             stage.fit()
@@ -2278,7 +2303,10 @@ final class Studio: NSObject, NSWindowDelegate {
         do {
             try job.result!.get()
             try library.finishSave(id: job.project, painting: job.painting)
-            if libraryProjectID == job.project { engine.savedRevision = job.painting.revision }
+            if libraryProjectID == job.project {
+                engine.savedRevision = job.painting.revision
+                if !engine.edited { recoveryStore.clearActiveDocument() }
+            }
         } catch {
             // The document may have reached disk before the preview or library index failed.
             if libraryProjectID == job.project { engine.savedRevision = UUID() }
@@ -2301,6 +2329,7 @@ final class Studio: NSObject, NSWindowDelegate {
                 if let job = activeSave { try finishSave(job, library: lib) }
                 try lib.saveProject(id: pid, painting: engine.doc, gpu: engine.gpu)
                 engine.savedRevision = engine.doc.revision
+                recoveryStore.clearActiveDocument()
                 stateChanged()
                 gallery?.reload()
                 note("画稿已保存")
@@ -2321,11 +2350,12 @@ final class Studio: NSObject, NSWindowDelegate {
         }
         guard let u = url else { return false }
         do {
-            engine.gpu.sync()
             try PaintingFile.save(engine.doc, engine.gpu, to: u)
             if libraryProjectID == nil {
+                recoveryStore.clearActiveDocument()
                 projectURL = u
                 engine.savedRevision = engine.doc.revision
+                recoveryStore.activateDocument(currentRecoveryDescriptor)
                 stateChanged()
                 NSDocumentController.shared.noteNewRecentDocumentURL(u)
             }
