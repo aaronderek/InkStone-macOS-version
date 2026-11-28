@@ -2547,9 +2547,17 @@ func runVerification() throws {
         }
         return
     }
+    if CommandLine.arguments.contains("--layer-ref") {
+        try verifyPlaceImageAsLayer(gpu)
+        try verifyReferenceSnapshot()
+        try verifyLayerAndReferenceControls(gpu)
+        return
+    }
     try checkOptimizations()
     try verifyLayerMasks(gpu)
     try verifyWillow(gpu)
+    try verifyPlaceImageAsLayer(gpu)
+    try verifyReferenceSnapshot()
     try testPaint(gpu, &c)
     try testBrushCatalog(&c)
     try testSketchBrushPresets(gpu, &c)
@@ -2579,6 +2587,7 @@ func runVerification() throws {
     if CommandLine.arguments.contains("--interface") {
         try verifyLayerMaskControls(gpu)
         try verifyWillowControls(gpu)
+        try verifyLayerAndReferenceControls(gpu)
         try verifyWindow(gpu)
     }
 }

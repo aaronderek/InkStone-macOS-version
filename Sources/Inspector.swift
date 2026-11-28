@@ -82,7 +82,14 @@ final class LayerRow: Plane, NSDraggingSource {
         super.keyDown(with: e)
     }
 
-    private var thumbBox: CGRect { CGRect(x: 40 + CGFloat(min(depth, 6)) * 11, y: 5, width: 32, height: 28) }
+    var eyeBox: CGRect { CGRect(x: 18, y: 12, width: 16, height: 14) }
+    var eyeHitBox: CGRect { CGRect(x: 0, y: 0, width: 37, height: bounds.height) }
+    var thumbBox: CGRect { CGRect(x: 52 + CGFloat(min(depth, 6)) * 12, y: 5, width: 32, height: 28) }
+    var chevronBox: CGRect { CGRect(x: thumbBox.minX - 13, y: 12, width: 10, height: 14) }
+    var chevronHitBox: CGRect {
+        let maxX = engine.doc.layers[id]?.layerMask == nil ? thumbBox.maxX : thumbBox.minX
+        return CGRect(x: eyeHitBox.maxX, y: 0, width: max(0, maxX - eyeHitBox.maxX), height: bounds.height)
+    }
 
     var maskBox: CGRect { thumbBox.offsetBy(dx: thumbBox.width + 5, dy: 0) }
 
@@ -124,7 +131,7 @@ final class LayerRow: Plane, NSDraggingSource {
 
         icon(
             l.visible ? "eye" : "eye.slash",
-            CGRect(x: 15, y: 12, width: 16, height: 14),
+            eyeBox,
             l.visible ? Theme.secondary : Theme.muted
         )
 
@@ -132,7 +139,7 @@ final class LayerRow: Plane, NSDraggingSource {
         if l.kind == .group {
             icon(
                 panel.folded.contains(id) ? "chevron.right" : "chevron.down",
-                CGRect(x: box.minX - 10, y: 13, width: 8, height: 12)
+                chevronBox
             )
             icon("folder.fill", CGRect(x: box.minX + 4, y: 10, width: 24, height: 18), Theme.accent)
         } else {
@@ -258,11 +265,13 @@ final class LayerRow: Plane, NSDraggingSource {
             engine.selectAlpha(id, e.modifierFlags.contains(.shift) ? .add : .replace)
             return
         }
-        if p.x < 34 {
+        if p.x < eyeHitBox.maxX {
             engine.attribute(id, "图层可见性") { $0.visible.toggle() }
             return
         }
-        if engine.doc.layers[id]?.info.kind == .group && p.x >= 34 && p.x <= (engine.doc.layers[id]?.layerMask == nil ? thumbBox.maxX : thumbBox.minX) {
+        if engine.doc.layers[id]?.info.kind == .group && p.x >= eyeHitBox.maxX
+            && p.x <= (engine.doc.layers[id]?.layerMask == nil ? thumbBox.maxX : thumbBox.minX)
+        {
             panel.toggleFold(id)
             return
         }
