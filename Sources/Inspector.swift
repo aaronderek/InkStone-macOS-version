@@ -437,6 +437,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
     private var toolOptionUpdates = [() -> Void]()
     private let colorBody = InspectorModule()
     private let parameterBody = InspectorModule()
+    private let strokeOptBody = InspectorModule()
     private let layerBody = InspectorModule()
     let library: BrushLibraryView
     let lowerTabs = NSSegmentedControl(labels: ["图层", "笔刷库"], trackingMode: .selectOne, target: nil, action: nil)
@@ -446,6 +447,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
     private var bottomReturn: ActionButton!
     private var topKind: StudioPanel? {
         if tabControl.selectedSegment == 0 { return .color }
+        if tabControl.selectedSegment == 2 && studio.tool == .brush { return .strokeOptimization }
         return studio.tool == .brush ? .parameters : nil
     }
     private var lowerKind: StudioPanel { studio.workspaceState.showsLibrary ? .library : .layers }
@@ -457,6 +459,8 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
     private var brushPresetsToggle: ActionButton!
     let brushScroll = NSScrollView()
     let brushParamsView: BrushParametersView
+    let strokeOptScroll = NSScrollView()
+    let strokeOptView: StrokeOptimizationView
 
     let layerList = Plane()
     let scroll = NSScrollView()
@@ -495,6 +499,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         library = BrushLibraryView(studio)
         picker = ColorStudioView(studio, showsTitle: false)
         brushParamsView = BrushParametersView(studio)
+        strokeOptView = StrokeOptimizationView(studio)
         gradientPanel = GradientPanel(studio)
         alpha = LayerOpacitySlider(value: 100, minValue: 0, maxValue: 100, target: nil, action: nil)
         tabControl = NSSegmentedControl(
@@ -540,6 +545,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         topHost.addSubview(tabDivider)
         topHost.addSubview(colorBody)
         topHost.addSubview(parameterBody)
+        topHost.addSubview(strokeOptBody)
         bottomHost.addSubview(layerBody)
         bottomHost.addSubview(library)
         topGrip = PanelGrip(studio) { [weak self] in self?.topKind }
@@ -624,6 +630,19 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
             self?.studio.syncBrushUI()
         }
 
+        strokeOptScroll.drawsBackground = false
+        strokeOptScroll.borderType = .noBorder
+        strokeOptScroll.hasVerticalScroller = true
+        strokeOptScroll.autohidesScrollers = true
+        strokeOptScroll.scrollerStyle = .overlay
+        strokeOptScroll.documentView = strokeOptView
+        strokeOptScroll.isHidden = true
+        strokeOptBody.addSubview(strokeOptScroll)
+
+        strokeOptView.onChange = { [weak self] in
+            self?.studio.syncBrushUI()
+        }
+
         let more = ActionButton("ellipsis", tip: "图层操作") { [weak self] in
             guard let self else { return }
             self.studio.layerMenu().popUp(
@@ -696,6 +715,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
 
         colorBody.onLayout = { [weak self] in self?.layoutColor() }
         parameterBody.onLayout = { [weak self] in self?.layoutParameters() }
+        strokeOptBody.onLayout = { [weak self] in self?.layoutStrokeOptimization() }
         layerBody.onLayout = { [weak self] in self?.layoutLayerBody() }
         folded = studio.workspaceState.foldedLayers ?? []
         updateBrushMiniAppearance()
@@ -762,7 +782,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         updatePanelVisibility()
         if !gradientScroll.isHidden {
             syncGradient()
-        } else if !brushScroll.isHidden {
+        } else if !brushScroll.isHidden || !strokeOptScroll.isHidden {
             syncBrushParams()
         } else if !colorScroll.isHidden {
             picker.sync()
@@ -774,17 +794,18 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
 
     func toolDidChange() {
         let tool = studio.tool
-        let label: String?
+        let labels: [String]
         switch tool {
-        case .brush: label = "笔刷设置"
-        case .gradient, .smudge, .wand: label = tool.title
-        default: label = nil
+        case .brush: labels = ["颜色", "笔刷设置", "笔迹优化"]
+        case .gradient, .smudge, .wand: labels = ["颜色", tool.title]
+        default: labels = ["颜色"]
         }
-        tabControl.segmentCount = label == nil ? 1 : 2
-        tabControl.isHidden = label == nil
-        colorHeading.isHidden = label != nil
-        if let label { tabControl.setLabel(label, forSegment: 1) }
-        displayTab(label == nil ? 0 : studio.workspaceState.toolTabs[tool.rawValue] ?? (tool == .gradient ? 1 : 0))
+        tabControl.segmentCount = labels.count
+        tabControl.segmentDistribution = labels.count > 2 ? .fillProportionally : .fillEqually
+        tabControl.isHidden = labels.count == 1
+        colorHeading.isHidden = labels.count != 1
+        for (index, label) in labels.enumerated() { tabControl.setLabel(label, forSegment: index) }
+        displayTab(labels.count == 1 ? 0 : studio.workspaceState.toolTabs[tool.rawValue] ?? (tool == .gradient ? 1 : 0))
     }
 
     func restoreSectionHeader() {
@@ -830,13 +851,14 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         switch kind {
         case .color: return colorBody
         case .parameters: return parameterBody
+        case .strokeOptimization: return strokeOptBody
         case .layers: return layerBody
         case .library: return library
         }
     }
 
     func attachModule(_ kind: StudioPanel) {
-        let host = (kind == .color || kind == .parameters) ? topHost : bottomHost
+        let host = (kind == .color || kind == .parameters || kind == .strokeOptimization) ? topHost : bottomHost
         host.addSubview(module(kind))
         updatePanelVisibility()
     }
@@ -858,6 +880,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         colorScroll.isHidden = colorBody.isHidden
         brushHeader.isHidden = parameterBody.isHidden
         brushScroll.isHidden = parameterBody.isHidden
+        strokeOptScroll.isHidden = strokeOptBody.isHidden
         gradientScroll.isHidden = !isTool || tool != .gradient
         toolScroll.isHidden = !isTool || tool == .brush || tool == .gradient
         topGrip.isHidden = topKind == nil
@@ -865,7 +888,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         topReturn.isHidden = topKind.flatMap { floating[$0] } == nil
         bottomReturn.isHidden = floating[lowerKind] == nil
         if !library.isHidden && libraryWasHidden { library.reload() }
-        if !brushScroll.isHidden { syncBrushParams() }
+        if !brushScroll.isHidden || !strokeOptScroll.isHidden { syncBrushParams() }
         needsLayout = true
         layoutSubtreeIfNeeded()
     }
@@ -898,6 +921,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         refreshBrushPreview()
         let oldHeight = brushParamsView.intrinsicContentSize.height
         brushParamsView.sync()
+        strokeOptView.sync()
         if oldHeight != brushParamsView.intrinsicContentSize.height {
             parameterBody.needsLayout = true
             needsLayout = true
@@ -922,6 +946,8 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
             desired = 42 + gradientOptions.preferredHeight + GradientPanel.preferredHeight
         } else if topKind == .parameters {
             desired = 88 + brushParamsView.intrinsicContentSize.height
+        } else if topKind == .strokeOptimization {
+            desired = 42 + strokeOptView.intrinsicContentSize.height
         } else {
             desired = 42 + toolOptions.preferredHeight
         }
@@ -967,6 +993,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         let colorRect = CGRect(x: 0, y: 40, width: max(40, tw), height: max(1, th - 40))
         if colorBody.superview === topHost { colorBody.frame = colorRect }
         if parameterBody.superview === topHost { parameterBody.frame = colorRect }
+        if strokeOptBody.superview === topHost { strokeOptBody.frame = colorRect }
         topReturn.frame = CGRect(x: (tw - 116) / 2, y: colorRect.minY + 12, width: 116, height: 30)
         gradientScroll.frame = colorRect
         toolScroll.frame = colorRect
@@ -1008,6 +1035,13 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
 
         let paramsH = brushParamsView.intrinsicContentSize.height
         brushParamsView.frame = CGRect(x: 0, y: 0, width: bw, height: max(brushRect.height, paramsH))
+    }
+
+    private func layoutStrokeOptimization() {
+        strokeOptScroll.frame = strokeOptBody.bounds
+        let w = max(120, strokeOptScroll.contentSize.width)
+        let h = strokeOptView.intrinsicContentSize.height
+        strokeOptView.frame = CGRect(x: 0, y: 0, width: w, height: max(strokeOptBody.bounds.height, h))
     }
 
     private func layoutBottomSection() {
@@ -1068,7 +1102,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
 
     func refresh() {
         picker.sync()
-        if !brushScroll.isHidden { syncBrushParams() }
+        if !brushScroll.isHidden || !strokeOptScroll.isHidden { syncBrushParams() }
         syncToolOptions()
         guard let active = studio.engine.doc.layers[studio.engine.doc.active]?.info else { return }
         blend.selectItem(at: active.blend.rawValue)

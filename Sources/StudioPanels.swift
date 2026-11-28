@@ -153,7 +153,7 @@ final class StudioPanels: NSObject, NSWindowDelegate {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
-        panel.minSize = CGSize(width: kind == .parameters ? 284 : 240, height: 220)
+        panel.minSize = CGSize(width: kind == .parameters ? 284 : 240, height: kind == .strokeOptimization ? 200 : 220)
         panel.setAccessibilityLabel(kind.title)
         windows[kind] = panel
         panel.contentView = PaletteContent(studio, kind, body: body)
@@ -219,9 +219,11 @@ final class StudioPanels: NSObject, NSWindowDelegate {
         panel.orderOut(nil)
         panel.contentView = nil
         studio.setInspectorShown(true)
-        if kind == .parameters && studio.tool != .brush { studio.use(.brush) }
+        if (kind == .parameters || kind == .strokeOptimization) && studio.tool != .brush { studio.use(.brush) }
         switch kind {
-        case .color, .parameters: studio.inspector.selectTab(kind == .color ? 0 : 1)
+        case .color: studio.inspector.selectTab(0)
+        case .parameters: studio.inspector.selectTab(1)
+        case .strokeOptimization: studio.inspector.selectTab(2)
         case .layers, .library: studio.inspector.selectLower(library: kind == .library)
         }
         studio.window.makeFirstResponder(studio.stage.input)

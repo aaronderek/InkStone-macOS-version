@@ -172,11 +172,17 @@ final class WillowStroke {
 }
 
 extension Engine {
-    func displayTiles(_ command: MTLCommandBuffer, in viewport: CGRect) -> [TileKey: MTLTexture] {
+    func displayTiles(
+        _ command: MTLCommandBuffer, in viewport: CGRect,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> [TileKey: MTLTexture] {
         updateCache(command, in: viewport)
-        guard let willow, willow.isCurrent(in: self) else { return cache }
-        willow.render(in: self, command: command, viewport: viewport)
-        return cache.merging(willow.displayTiles) { _, preview in preview }
+        if let willow, willow.isCurrent(in: self) {
+            willow.render(in: self, command: command, viewport: viewport)
+            return cache.merging(willow.displayTiles) { _, preview in preview }
+        }
+        let predicted = renderPredictionTiles(command, in: viewport, now: now)
+        return predicted.isEmpty ? cache : cache.merging(predicted) { _, preview in preview }
     }
 
     @discardableResult

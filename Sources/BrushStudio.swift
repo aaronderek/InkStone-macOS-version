@@ -222,6 +222,8 @@ private final class ParamSlider: Plane, NSTextFieldDelegate {
     let suffix: String
     let action: (Float) -> Void
     private var current: Float = 0
+    var value: Float { current }
+    var disabledText: String? { didSet { refreshFieldText() } }
 
     var isEnabled: Bool = true {
         didSet {
@@ -231,6 +233,7 @@ private final class ParamSlider: Plane, NSTextFieldDelegate {
             label.alphaValue = alpha
             field.alphaValue = alpha
             slider.alphaValue = alpha
+            refreshFieldText()
         }
     }
 
@@ -283,10 +286,16 @@ private final class ParamSlider: Plane, NSTextFieldDelegate {
         current = clamped
         let span = max(0.0001, maxVal - minVal)
         slider.doubleValue = Double((clamped - minVal) / span)
-        if decimals == 0 {
-            field.stringValue = "\(Int(clamped.rounded()))" + suffix
+        refreshFieldText()
+    }
+
+    private func refreshFieldText() {
+        if !isEnabled, let disabledText {
+            field.stringValue = disabledText
+        } else if decimals == 0 {
+            field.stringValue = "\(Int(current.rounded()))" + suffix
         } else {
-            field.stringValue = String(format: "%.\(decimals)f", clamped) + suffix
+            field.stringValue = String(format: "%.\(decimals)f", current) + suffix
         }
     }
 
@@ -326,7 +335,6 @@ final class BrushParametersView: Plane {
     private var hardnessSlider: ParamSlider!
     private var spacingSlider: ParamSlider!
     private var flowSlider: ParamSlider!
-    private var smoothingSlider: ParamSlider!
     private var grainIntensitySlider: ParamSlider!
     private var grainSizeSlider: ParamSlider!
 
@@ -403,9 +411,6 @@ final class BrushParametersView: Plane {
         flowSlider = ParamSlider("流量", min: 1, max: 100, suffix: "%", help: "行笔时落下多少颜料。不透明度限制整笔的最大覆盖。") { [weak self] v in
             self?.mutate { $0.flow = clamp(v / 100, 0.01, 1.0) }
         }
-        smoothingSlider = ParamSlider("平滑度", min: 0, max: 100, decimals: 0, suffix: "%") { [weak self] v in
-            self?.mutate { $0.smoothing = clamp(v / 100, 0, 1) }
-        }
         grainIntensitySlider = ParamSlider("颗粒强度", min: 0, max: 100, suffix: "%", help: "数值越高，单次落笔留下的颗粒越明显。叠画会逐渐填满间隙。") { [weak self] v in
             self?.mutate { $0.grain.intensity = v / 100 }
         }
@@ -452,7 +457,7 @@ final class BrushParametersView: Plane {
 
         for v: NSView in [
             roundnessSlider, angleSlider, followCheck,
-            hardnessSlider, spacingSlider, flowSlider, smoothingSlider,
+            hardnessSlider, spacingSlider, flowSlider,
             grainIntensitySlider, grainSizeSlider,
             pressureSectionLabel, pressureSectionLine,
             pressureSizeCheck, minSizeSlider, sizeCurveSlider,
@@ -530,8 +535,7 @@ final class BrushParametersView: Plane {
         spacingSlider.frame = CGRect(x: rightColX, y: y, width: colW, height: 37)
         y += 46
 
-        flowSlider.frame = CGRect(x: pad, y: y, width: colW, height: 37)
-        smoothingSlider.frame = CGRect(x: rightColX, y: y, width: colW, height: 37)
+        flowSlider.frame = CGRect(x: pad, y: y, width: w, height: 37)
         y += 48
 
         if showsGrainControls {
@@ -590,7 +594,6 @@ final class BrushParametersView: Plane {
         hardnessSlider.show(p.hardness * 100)
         spacingSlider.show(p.spacing * 100)
         flowSlider.show(p.flow * 100)
-        smoothingSlider.show(p.smoothing * 100)
         let hasGrain = p.tipShape == .grain
         if hasGrain != showsGrainControls {
             showsGrainControls = hasGrain
@@ -650,5 +653,144 @@ final class BrushParametersView: Plane {
     @objc private func resetDefaults() {
         guard !syncing else { return }
         studio.resetPreset()
+    }
+}
+
+final class StrokeOptimizationView: Plane {
+    unowned let studio: Studio
+    var onChange: (() -> Void)?
+
+    private let presetName = Theme.label("", 12, .semibold)
+    private let headerLine = Plane(Theme.line)
+    let smoothingCheck = NSButton(checkboxWithTitle: "自适应平滑", target: nil, action: nil)
+    private var smoothingSlider: ParamSlider!
+    private let sectionLine = Plane(Theme.line)
+    let predictionCheck = NSButton(checkboxWithTitle: "笔迹预测", target: nil, action: nil)
+    private var predictionSlider: ParamSlider!
+    private var syncing = false
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 282, height: 204) }
+
+    init(_ studio: Studio) {
+        self.studio = studio
+        super.init(.clear)
+
+        presetName.usesSingleLineMode = true
+        presetName.lineBreakMode = .byTruncatingTail
+
+        smoothingCheck.controlSize = .small
+        smoothingCheck.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        smoothingCheck.toolTip = "慢画时抑制抖动，快画时更紧密地跟随笔尖"
+        smoothingCheck.target = self
+        smoothingCheck.action = #selector(smoothingToggled)
+
+        smoothingSlider = ParamSlider(
+            "平滑强度", min: 1, max: 100, decimals: 0, suffix: "%",
+            help: "慢画时抑制抖动，快画时更紧密地跟随笔尖"
+        ) { [weak self] v in
+            self?.mutate { $0.smoothing = clamp(v / 100, 0.01, 1.0) }
+        }
+        smoothingSlider.disabledText = "关"
+        smoothingSlider.show(BrushProfile.defaultSmoothingStrength * 100)
+
+        predictionCheck.controlSize = .small
+        predictionCheck.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        predictionCheck.toolTip = "临时预览笔尖接下来的轨迹，收到实测位置后更新"
+        predictionCheck.target = self
+        predictionCheck.action = #selector(predictionToggled)
+
+        predictionSlider = ParamSlider(
+            "预测时长", min: 1, max: Float(BrushProfile.maxPredictionMs), decimals: 0, suffix: " ms",
+            help: "临时预览笔尖接下来的轨迹，不会写入保存、撤销或导出"
+        ) { [weak self] v in
+            self?.mutate { $0.predictionMs = clamp(Int(v.rounded()), 1, BrushProfile.maxPredictionMs) }
+        }
+        predictionSlider.disabledText = "关"
+        predictionSlider.show(Float(BrushProfile.defaultPredictionMs))
+
+        for view: NSView in [
+            presetName, headerLine,
+            smoothingCheck, smoothingSlider,
+            sectionLine,
+            predictionCheck, predictionSlider,
+        ] {
+            addSubview(view)
+        }
+
+        sync()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let pad: CGFloat = 14
+        let w = max(60, bounds.width - pad * 2)
+        var y: CGFloat = 8
+
+        presetName.frame = CGRect(x: pad, y: y, width: w, height: 18)
+        y += 24
+        headerLine.frame = CGRect(x: pad, y: y, width: w, height: 1)
+        y += 10
+
+        smoothingCheck.frame = CGRect(x: pad, y: y, width: w, height: 20)
+        y += 24
+        smoothingSlider.frame = CGRect(x: pad, y: y, width: w, height: 37)
+        y += 45
+
+        sectionLine.frame = CGRect(x: pad, y: y, width: w, height: 1)
+        y += 10
+
+        predictionCheck.frame = CGRect(x: pad, y: y, width: w, height: 20)
+        y += 24
+        predictionSlider.frame = CGRect(x: pad, y: y, width: w, height: 37)
+    }
+
+    private func mutate(_ edit: (inout BrushProfile) -> Void) {
+        guard !syncing else { return }
+        if studio.tool != .brush { studio.use(.brush) }
+        let original = studio.settings.profile
+        var p = original
+        edit(&p)
+        guard p != original else { return }
+        studio.settings.profile = p
+        onChange?()
+    }
+
+    func sync() {
+        syncing = true
+        defer { syncing = false }
+        presetName.stringValue = studio.selectedPreset.title
+        let p = studio.currentBrushRecipe.profile
+
+        let smoothingOn = p.smoothingEnabled
+        smoothingCheck.state = smoothingOn ? .on : .off
+        if smoothingOn {
+            smoothingSlider.show(clamp(p.smoothing * 100, 1, 100))
+        }
+        smoothingSlider.isEnabled = smoothingOn
+
+        let predictionOn = p.predictionEnabled
+        predictionCheck.state = predictionOn ? .on : .off
+        if predictionOn {
+            predictionSlider.show(Float(clamp(p.predictionMs, 1, BrushProfile.maxPredictionMs)))
+        }
+        predictionSlider.isEnabled = predictionOn
+    }
+
+    @objc private func smoothingToggled() {
+        mutate {
+            $0.smoothing = smoothingCheck.state == .on
+                ? clamp(smoothingSlider.value / 100, 0.01, 1.0)
+                : 0
+        }
+    }
+
+    @objc private func predictionToggled() {
+        mutate {
+            $0.predictionMs = predictionCheck.state == .on
+                ? clamp(Int(predictionSlider.value.rounded()), 1, BrushProfile.maxPredictionMs)
+                : 0
+        }
     }
 }
