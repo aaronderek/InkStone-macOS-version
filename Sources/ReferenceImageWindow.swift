@@ -306,7 +306,7 @@ final class ReferenceTopBarButton: NSButton {
 
     private func refreshIcon() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let color = Theme.chromeText.withAlphaComponent(isEnabled ? 1.0 : 0.35)
+            let color = Theme.chromeText.withAlphaComponent(isEnabled ? 1.0 : 0.72)
             let weight: NSFont.Weight = isActiveState ? .semibold : .medium
             let config = NSImage.SymbolConfiguration(pointSize: 13, weight: weight)
             let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: toolTip)?
@@ -353,7 +353,7 @@ final class ReferenceTopBarButton: NSButton {
 final class ReferenceTopBar: Plane {
     static let height: CGFloat = 38
 
-    let actionPill = FloatingGlassPill()
+    private(set) var controlsFrame: CGRect = .zero
     let importButton: ReferenceTopBarButton
     let clearButton: ReferenceTopBarButton
     let pinButton: ReferenceTopBarButton
@@ -367,20 +367,16 @@ final class ReferenceTopBar: Plane {
         self.clearButton = clearButton
         self.pinButton = pinButton
         super.init(.clear)
-        actionPill.cornerRadiusOverride = 14
-        actionPill.isInteractiveGlass = true
-        actionPill.fallbackBlendingMode = .withinWindow
-        addSubview(actionPill)
-        actionPill.addSubview(importButton)
-        actionPill.addSubview(clearButton)
-        actionPill.addSubview(pinButton)
+        addSubview(importButton)
+        addSubview(clearButton)
+        addSubview(pinButton)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func mouseDown(with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
-        guard !actionPill.frame.contains(local) else {
+        guard !controlsFrame.contains(local) else {
             super.mouseDown(with: event)
             return
         }
@@ -409,21 +405,16 @@ final class ReferenceTopBar: Plane {
             }
         }
 
-        let pillH: CGFloat = 28
-        let btnW: CGFloat = 28
+        let btnW: CGFloat = 26
         let btnH: CGFloat = 24
-        let padX: CGFloat = 4
-        let gap: CGFloat = 2
-        let pillW = padX * 2 + btnW * 3 + gap * 2
-        let pillY = max(3, round(centerY - pillH * 0.5))
-        actionPill.frame = CGRect(x: leftEdge, y: pillY, width: pillW, height: pillH)
-
-        let btnY = round((pillH - btnH) * 0.5)
-        var x = padX
+        let gap: CGFloat = 4
+        let btnY = max(3, round(centerY - btnH * 0.5))
+        var x = leftEdge
         for btn in [importButton, clearButton, pinButton] {
             btn.frame = CGRect(x: x, y: btnY, width: btnW, height: btnH)
             x += btnW + gap
         }
+        controlsFrame = importButton.frame.union(pinButton.frame)
     }
 }
 

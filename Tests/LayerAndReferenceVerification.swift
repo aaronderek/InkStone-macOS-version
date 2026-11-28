@@ -349,22 +349,29 @@ func verifyLayerAndReferenceControls(_ gpu: GPU) throws {
         throw InkError("参考图面板透明标题栏或缩放配置不正确")
     }
 
-    // Top bar Liquid Glass capsule avoids macOS close traffic light and leaves draggable middle space.
+    // Top bar controls avoid macOS close traffic light without a glass capsule backdrop and leave draggable middle space.
     controller.panel.contentView?.layoutSubtreeIfNeeded()
-    let pillRect = controller.topBar.convert(controller.topBar.actionPill.bounds, from: controller.topBar.actionPill)
+    let controlsRect = controller.topBar.controlsFrame
     let importRect = controller.topBar.convert(controller.importButton.bounds, from: controller.importButton)
     let clearRect = controller.topBar.convert(controller.clearButton.bounds, from: controller.clearButton)
     let pinRect = controller.topBar.convert(controller.pinButton.bounds, from: controller.pinButton)
+    guard !(controller.importButton.superview is FloatingGlassPill),
+        controller.importButton.superview === controller.topBar,
+        controller.clearButton.superview === controller.topBar,
+        controller.pinButton.superview === controller.topBar
+    else {
+        throw InkError("参考图左上角控件不应包裹在玻璃胶囊背景内")
+    }
     if let closeBtn = controller.panel.standardWindowButton(.closeButton) {
         let closeRect = controller.topBar.convert(closeBtn.bounds, from: closeBtn)
-        guard pillRect.minX > closeRect.maxX,
-            importRect.minX >= pillRect.minX,
+        guard controlsRect.minX > closeRect.maxX,
+            importRect.minX >= controlsRect.minX,
             clearRect.minX >= importRect.maxX,
             pinRect.minX >= clearRect.maxX,
-            pinRect.maxX <= pillRect.maxX,
-            controller.topBar.bounds.width - pillRect.maxX > 80
+            pinRect.maxX <= controlsRect.maxX,
+            controller.topBar.bounds.width - controlsRect.maxX > 80
         else {
-            throw InkError("参考图顶栏液态玻璃胶囊未避开关闭控件或缺少拖动空间 close=\(closeRect) pill=\(pillRect)")
+            throw InkError("参考图顶栏控件未避开关闭控件或缺少拖动空间 close=\(closeRect) controls=\(controlsRect)")
         }
     }
 
