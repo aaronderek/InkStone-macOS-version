@@ -3,56 +3,91 @@ import MetalKit
 
 private final class ArtboardBackdropView: Plane {
     unowned let stage: CanvasStage
+    private let artboardLayer = CAShapeLayer()
+    private var lastTransform: CGAffineTransform?
+    private var lastDocBounds: CGRect = .zero
+    private var lastViewBounds: CGRect = .zero
 
     init(_ stage: CanvasStage) {
         self.stage = stage
-        super.init(.clear)
+        super.init(Theme.matte)
+        artboardLayer.fillRule = .evenOdd
+        artboardLayer.shadowOffset = CGSize(width: 0, height: 4)
+        artboardLayer.shadowRadius = 14
+        layer?.addSublayer(artboardLayer)
+        syncAppearance()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func draw(_ dirtyRect: NSRect) {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncAppearance()
+    }
+
+    override func layout() {
+        super.layout()
+        syncTransform(force: true)
+    }
+
+    func syncAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            Theme.matte.setFill()
-            bounds.fill()
-
-            let docBounds = stage.engine.doc.bounds
-            guard docBounds.width > 1, docBounds.height > 1 else { return }
-            var xf = stage.docToView
-            let quadPath = CGPath(rect: docBounds, transform: &xf)
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-
-            if let ctx = NSGraphicsContext.current?.cgContext {
-                ctx.saveGState()
-                ctx.setShadow(
-                    offset: CGSize(width: 0, height: -5),
-                    blur: 24,
-                    color: NSColor.black.withAlphaComponent(isDark ? 0.50 : 0.16).cgColor
-                )
-                Theme.panel.setFill()
-                ctx.addPath(quadPath)
-                ctx.fillPath()
-                ctx.restoreGState()
-
-                ctx.saveGState()
-                ctx.setShadow(
-                    offset: CGSize(width: 0, height: -1),
-                    blur: 4,
-                    color: NSColor.black.withAlphaComponent(isDark ? 0.36 : 0.12).cgColor
-                )
-                Theme.panel.setFill()
-                ctx.addPath(quadPath)
-                ctx.fillPath()
-                ctx.restoreGState()
-
-                ctx.saveGState()
-                ctx.setStrokeColor((isDark ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.12)).cgColor)
-                ctx.setLineWidth(1)
-                ctx.addPath(quadPath)
-                ctx.strokePath()
-                ctx.restoreGState()
-            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.backgroundColor = Theme.matte.cgColor
+            artboardLayer.fillColor = Theme.panel.cgColor
+            artboardLayer.strokeColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.10)
+                : NSColor.black.withAlphaComponent(0.12)).cgColor
+            artboardLayer.shadowColor = NSColor.black.cgColor
+            updateShadowVisibility(isDark: isDark)
+            CATransaction.commit()
         }
+    }
+
+    func syncTransform(force: Bool = false) {
+        let docBounds = stage.engine.doc.bounds
+        let xf = stage.docToView
+        let viewBounds = bounds
+        guard force || lastTransform != xf || lastDocBounds != docBounds || lastViewBounds != viewBounds else { return }
+        lastTransform = xf
+        lastDocBounds = docBounds
+        lastViewBounds = viewBounds
+
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        artboardLayer.frame = viewBounds
+        guard docBounds.width > 1, docBounds.height > 1, !viewBounds.isEmpty else {
+            artboardLayer.path = nil
+            artboardLayer.shadowPath = nil
+            artboardLayer.shadowOpacity = 0
+            CATransaction.commit()
+            return
+        }
+        var transform = xf
+        let quadPath = CGPath(rect: docBounds, transform: &transform)
+        artboardLayer.path = quadPath
+        artboardLayer.shadowPath = quadPath
+        updateShadowVisibility(isDark: isDark, path: quadPath, viewBounds: viewBounds)
+        CATransaction.commit()
+    }
+
+    private func updateShadowVisibility(isDark: Bool, path: CGPath? = nil, viewBounds: CGRect? = nil) {
+        let activePath = path ?? artboardLayer.path
+        let b = viewBounds ?? bounds
+        let covered: Bool
+        if let activePath, !b.isEmpty {
+            covered = activePath.contains(CGPoint(x: b.minX, y: b.minY))
+                && activePath.contains(CGPoint(x: b.maxX, y: b.minY))
+                && activePath.contains(CGPoint(x: b.minX, y: b.maxY))
+                && activePath.contains(CGPoint(x: b.maxX, y: b.maxY))
+        } else {
+            covered = true
+        }
+        artboardLayer.lineWidth = covered ? 0 : 1
+        artboardLayer.shadowOpacity = covered ? 0 : (isDark ? 0.42 : 0.16)
     }
 }
 
@@ -112,6 +147,11 @@ final class CanvasStage: NSView, MTKViewDelegate {
     private var lastLayerColorSpace: CanvasColorSpace?
     private var backdropTransform: CGAffineTransform?
     private var backdropDocumentBounds: CGRect?
+    private var lastHUDLayerName: String?
+    private var lastHUDFlippedH: Bool?
+    private var lastHUDFlippedV: Bool?
+    private var lastHUDRotationText: String?
+    private static let fixedZoomPopWidth: CGFloat = 72
 
     var zoom: CGFloat = 1
     var offset = CGPoint.zero
@@ -289,7 +329,7 @@ final class CanvasStage: NSView, MTKViewDelegate {
         if viewport.size != lastViewportSize {
             let previousSize = lastViewportSize
             lastViewportSize = viewport.size
-            backdrop.needsDisplay = true
+            backdrop.syncTransform()
             if fitted {
                 fit()
             } else {
@@ -339,10 +379,7 @@ final class CanvasStage: NSView, MTKViewDelegate {
     func fullRightBottomMinX() -> CGFloat {
         let pad: CGFloat = 14
         let canvasWidth = viewport.width
-        let zoomTitle = zoomButton.titleOfSelectedItem ?? "100%"
-        let zoomTextW = (zoomTitle as NSString).size(withAttributes: [.font: zoomButton.font!]).width
-        let zoomPopW = clamp(ceil(zoomTextW) + 22, 54, 86)
-        let zoomTotalW = 41 + zoomPopW + 6
+        let zoomTotalW = 41 + Self.fixedZoomPopWidth + 6
         let fullZoomMinX = max(pad, canvasWidth - pad - zoomTotalW)
         let hasRotation = abs(screenRotation) >= 0.004
         let hasOrientation = hasRotation || flippedV
@@ -376,27 +413,31 @@ final class CanvasStage: NSView, MTKViewDelegate {
 
         if compact {
             let zoomTotalW: CGFloat = 40
-            zoomHUD.frame = CGRect(
+            let zoomFrame = CGRect(
                 x: max(pad, canvasWidth - rightEdgeInset - zoomTotalW),
                 y: bottomY,
                 width: zoomTotalW,
                 height: pillH
             )
-            compactZoomButton.frame = CGRect(x: 5, y: 5, width: 30, height: 30)
+            if zoomHUD.frame != zoomFrame { zoomHUD.frame = zoomFrame }
+            let compactFrame = CGRect(x: 5, y: 5, width: 30, height: 30)
+            if compactZoomButton.frame != compactFrame { compactZoomButton.frame = compactFrame }
         } else {
-            let zoomTitle = zoomButton.titleOfSelectedItem ?? "100%"
-            let zoomTextW = (zoomTitle as NSString).size(withAttributes: [.font: zoomButton.font!]).width
-            let zoomPopW = clamp(ceil(zoomTextW) + 22, 54, 86)
+            let zoomPopW = Self.fixedZoomPopWidth
             let zoomTotalW = 41 + zoomPopW + 6
-            zoomHUD.frame = CGRect(
+            let zoomFrame = CGRect(
                 x: max(pad, canvasWidth - rightEdgeInset - zoomTotalW),
                 y: bottomY,
                 width: zoomTotalW,
                 height: pillH
             )
-            flipHButton.frame = CGRect(x: 5, y: 5, width: 30, height: 30)
-            zoomDivider.frame = CGRect(x: 38, y: 11, width: 1, height: 18)
-            zoomButton.frame = CGRect(x: 41, y: 7, width: zoomPopW, height: 26)
+            if zoomHUD.frame != zoomFrame { zoomHUD.frame = zoomFrame }
+            let flipFrame = CGRect(x: 5, y: 5, width: 30, height: 30)
+            if flipHButton.frame != flipFrame { flipHButton.frame = flipFrame }
+            let dividerFrame = CGRect(x: 38, y: 11, width: 1, height: 18)
+            if zoomDivider.frame != dividerFrame { zoomDivider.frame = dividerFrame }
+            let popFrame = CGRect(x: 41, y: 7, width: zoomPopW, height: 26)
+            if zoomButton.frame != popFrame { zoomButton.frame = popFrame }
         }
 
         let hasRotation = abs(screenRotation) >= 0.004
@@ -405,25 +446,28 @@ final class CanvasStage: NSView, MTKViewDelegate {
         orientationHUD.isHidden = !hasOrientation || visibleCanvasW < 260
         if !orientationHUD.isHidden {
             let oriW = orientationHUDWidth()
-            orientationHUD.frame = CGRect(
+            let oriFrame = CGRect(
                 x: max(pad, zoomHUD.frame.minX - 8 - oriW),
                 y: bottomY,
                 width: oriW,
                 height: pillH
             )
-            orientationResetBtn.frame = CGRect(x: 5, y: 5, width: oriW - 10, height: 30)
+            if orientationHUD.frame != oriFrame { orientationHUD.frame = oriFrame }
+            let oriBtnFrame = CGRect(x: 5, y: 5, width: oriW - 10, height: 30)
+            if orientationResetBtn.frame != oriBtnFrame { orientationResetBtn.frame = oriBtnFrame }
         }
 
         let rightAnchorX = rightBottomMinX
         let maxStatusW = max(90, rightAnchorX - pad - 10)
         let statusW = clamp(statusDesiredWidth, 72, max(72, maxStatusW))
         statusHUD.isHidden = compact || statusLabel.stringValue.isEmpty || visibleCanvasW < 220
-        statusHUD.frame = CGRect(
+        let statusFrame = CGRect(
             x: pad,
             y: bottomY,
             width: statusW,
             height: pillH
         )
+        if statusHUD.frame != statusFrame { statusHUD.frame = statusFrame }
         layoutStatusLabel()
 
         if !messageHUD.isHidden {
@@ -451,6 +495,18 @@ final class CanvasStage: NSView, MTKViewDelegate {
             zoomButton.item(at: 0)?.title = z
             zoomButton.selectItem(at: 0)
         }
+        let rotText: String? = (abs(screenRotation) >= 0.004 || flippedV)
+            ? String(format: "%.2f|%d", screenRotation, flippedV ? 1 : 0)
+            : nil
+        let layoutAffectingChanged = lastHUDLayerName != layerName
+            || lastHUDFlippedH != flippedH
+            || lastHUDFlippedV != flippedV
+            || lastHUDRotationText != rotText
+        guard layoutAffectingChanged else { return }
+        lastHUDLayerName = layerName
+        lastHUDFlippedH = flippedH
+        lastHUDFlippedV = flippedV
+        lastHUDRotationText = rotText
         if let workspace = superview as? Workspace {
             workspace.layoutBottomRow()
         } else {
@@ -671,7 +727,7 @@ final class CanvasStage: NSView, MTKViewDelegate {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        backdrop.needsDisplay = true
+        backdrop.syncAppearance()
         metal.needsDisplay = true
     }
 
@@ -690,12 +746,14 @@ final class CanvasStage: NSView, MTKViewDelegate {
         if transform != backdropTransform || documentBounds != backdropDocumentBounds {
             backdropTransform = transform
             backdropDocumentBounds = documentBounds
-            backdrop.needsDisplay = true
+            backdrop.syncTransform()
             input.updatePointer()
         }
         metal.needsDisplay = true
         input.needsDisplay = true
-        updateAntsAnimation()
+        if engine.mask != nil || antsTimer != nil {
+            updateAntsAnimation()
+        }
     }
 
     func updateAntsAnimation() {
@@ -781,7 +839,7 @@ final class CanvasStage: NSView, MTKViewDelegate {
     }
 }
 
-private enum Gesture { case idle, paint, fill, willow, gradient, pan, rotate, rotateReleased, pick, lasso, transform, wander }
+private enum Gesture { case idle, paint, fill, willow, gradient, pan, rotate, rotateReleased, zoom, zoomReleased, pick, lasso, transform, wander }
 
 private struct GradientDrag {
     let onMask: Bool
@@ -870,6 +928,12 @@ final class CanvasInput: NSView {
     private var rotateStartScreen: CGFloat = 0, rotateStartAngle: CGFloat?
     private var rotationKeyCode: UInt16?
     private var rotationUsesShortcut = false
+    private var zoomKeyCode: UInt16?
+    private var zoomUsesShortcut = false
+    private var zoomUsedDuringHold = false
+    private var zoomDidDrag = false
+    private var zoomStartValue: CGFloat = 1
+    private var zoomAnchor = CGPoint.zero
     private var path: [CGPoint] = [], maskOp = MaskOp.replace
     private var gradientDrag: GradientDrag?
     private var transformStart = CGAffineTransform.identity, handle = -1
@@ -977,6 +1041,7 @@ final class CanvasInput: NSView {
 
     private func showsTip(at point: CGPoint) -> Bool {
         [.brush, .eraser, .smudge].contains(studio.tool) && !spaceHeld && rotationKeyCode == nil
+            && zoomKeyCode == nil && gesture != .zoom && gesture != .zoomReleased
             && (gesture == .paint || (gesture == .idle && !optionHeld))
             && bounds.contains(point) && engine.doc.bounds.contains(stage.docPoint(point))
     }
@@ -991,6 +1056,8 @@ final class CanvasInput: NSView {
             cursor = .closedHand
         } else if rotationKeyCode != nil || spaceHeld || studio.tool == .hand || studio.tool == .move {
             cursor = .openHand
+        } else if zoomKeyCode != nil || gesture == .zoom || gesture == .zoomReleased || studio.tool == .zoom {
+            cursor = .crosshair
         } else if showsTip(at: point) {
             cursor = Self.transparentCursor
         } else {
@@ -1125,8 +1192,14 @@ final class CanvasInput: NSView {
             updatePointer()
             return
         }
-        if tool == .zoom {
-            stage.setZoom(stage.zoom * (e.modifierFlags.contains(.option) ? 0.8 : 1.25), at: v)
+        if zoomKeyCode != nil || tool == .zoom {
+            gesture = .zoom
+            zoomUsesShortcut = zoomKeyCode != nil
+            if zoomUsesShortcut { zoomUsedDuringHold = true }
+            zoomDidDrag = false
+            zoomStartValue = stage.zoom
+            zoomAnchor = v
+            updatePointer()
             return
         }
         if tool == .transform || tool == .move {
@@ -1393,6 +1466,10 @@ final class CanvasInput: NSView {
         spaceHeld = false
         optionHeld = false
         rotationKeyCode = nil
+        zoomKeyCode = nil
+        zoomUsesShortcut = false
+        zoomUsedDuringHold = false
+        zoomDidDrag = false
         path = []
         previousColor = nil
         clearLiveTip()
@@ -1468,6 +1545,11 @@ final class CanvasInput: NSView {
             stage.setScreenRotation(nextScreen, at: stage.viewport.center)
             let deg = Int((stage.screenRotation * 180 / .pi).rounded())
             stage.showTransientHUD(text: "\(deg)°", at: v)
+        case .zoom:
+            guard zoomDidDrag || press.distance(v) >= 3 else { return }
+            zoomDidDrag = true
+            let delta = (v.x - press.x) + (v.y - press.y)
+            stage.setZoom(zoomStartValue * exp(clamp(delta * 0.007, -6, 6)), at: zoomAnchor)
         case .willow:
             engine.willow?.append(p)
             stage.metal.needsDisplay = true
@@ -1540,6 +1622,15 @@ final class CanvasInput: NSView {
             if studio.tool == .move { engine.applyTransform() }
         case .rotate:
             stage.hideTransientHUD()
+        case .zoom:
+            if !zoomDidDrag {
+                stage.setZoom(stage.zoom * (e.modifierFlags.contains(.option) ? 0.8 : 1.25), at: v)
+            }
+            zoomDidDrag = false
+            zoomUsesShortcut = false
+        case .zoomReleased:
+            zoomDidDrag = false
+            zoomUsesShortcut = false
         case .wander:
             stage.hideWandHUD()
             if let session = wandSession {
@@ -1591,11 +1682,20 @@ final class CanvasInput: NSView {
         }
     }
     override func keyDown(with e: NSEvent) {
-        if e.charactersIgnoringModifiers?.lowercased() == "r",
-            e.modifierFlags.intersection([.command, .control, .option]).isEmpty
-        {
+        let lower = e.charactersIgnoringModifiers?.lowercased()
+        let noCmdMods = e.modifierFlags.intersection([.command, .control, .option]).isEmpty
+        if lower == "r", noCmdMods {
             if !e.isARepeat {
                 rotationKeyCode = e.keyCode
+                updatePointer()
+                needsDisplay = true
+            }
+            return
+        }
+        if lower == "z", noCmdMods {
+            if !e.isARepeat && zoomKeyCode == nil && gesture == .idle {
+                zoomKeyCode = e.keyCode
+                zoomUsedDuringHold = false
                 updatePointer()
                 needsDisplay = true
             }
@@ -1607,6 +1707,8 @@ final class CanvasInput: NSView {
     override func keyUp(with e: NSEvent) {
         if e.keyCode == rotationKeyCode {
             releaseRotationShortcut()
+        } else if e.keyCode == zoomKeyCode {
+            releaseZoomShortcut(allowToolToggle: true)
         } else if e.keyCode == 49 {
             spaceHeld = false
             updatePointer()
@@ -1619,6 +1721,7 @@ final class CanvasInput: NSView {
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
         releaseRotationShortcut()
+        releaseZoomShortcut(allowToolToggle: false)
         return true
     }
 
@@ -1631,6 +1734,21 @@ final class CanvasInput: NSView {
             updatePointer()
             needsDisplay = true
         }
+    }
+
+    private func releaseZoomShortcut(allowToolToggle: Bool) {
+        guard zoomKeyCode != nil else { return }
+        zoomKeyCode = nil
+        let used = zoomUsedDuringHold
+        zoomUsedDuringHold = false
+        if gesture == .zoom && zoomUsesShortcut {
+            gesture = .zoomReleased
+            zoomUsesShortcut = false
+        } else if allowToolToggle && !used && gesture == .idle && studio.tool != .zoom {
+            studio.use(.zoom)
+        }
+        updatePointer()
+        needsDisplay = true
     }
 
     private func handles(_ f: Floating) -> [CGPoint] {
@@ -1765,7 +1883,8 @@ final class CanvasInput: NSView {
                 s.stroke()
             }
         }
-        guard let p = hover, !spaceHeld, rotationKeyCode == nil, gesture != .rotate, gesture != .rotateReleased,
+        guard let p = hover, !spaceHeld, rotationKeyCode == nil, zoomKeyCode == nil,
+            gesture != .rotate, gesture != .rotateReleased, gesture != .zoom, gesture != .zoomReleased,
             engine.doc.bounds.contains(stage.docPoint(p))
         else { return }
         if gesture == .pick, let prior = previousColor {

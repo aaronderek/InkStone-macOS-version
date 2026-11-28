@@ -755,7 +755,7 @@ final class Engine {
     }
     func updateCache(_ cb: MTLCommandBuffer, in viewport: CGRect? = nil) {
         updateGround(cb)
-        if let viewport, viewport != lastCacheViewport {
+        if let viewport, viewport != lastCacheViewport, cache.count > 256 {
             let nearby = viewport.insetBy(dx: -CGFloat(tileSide), dy: -CGFloat(tileSide))
             for key in cache.keys where !nearby.intersects(key.rect) {
                 cache.removeValue(forKey: key)
