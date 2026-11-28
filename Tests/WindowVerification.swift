@@ -1835,6 +1835,7 @@ func verifyWindow(_ gpu: GPU) throws {
         try assertCompactLayout()
     }
     s.window.orderOut(nil)
+    try verifyZoomScrubAndPerformance(gpu)
     try verifyVaultTouchIDFirst(pump: pump)
     try verifyGalleryWindow(gpu, pump: pump, captureDir: captureDir)
     print("PASS: native window, canvas event routing, brush picker, undo, panels, Vault Touch ID-first, Gallery, NewCanvasSheet and Metal drawable")
@@ -2461,4 +2462,119 @@ private func verifyGalleryWindow(_ gpu: GPU, pump: (TimeInterval) -> Void, captu
     galleryWin.close()
     pump(0.05)
     print("PASS: GalleryController (1180×780 & 850×650), inspector-aligned toolbar, scoped search, Theme.secondary contrast, and canvas presets")
+}
+
+private func verifyZoomScrubAndPerformance(_ gpu: GPU) throws {
+    let s = try openCanvasVerificationWindow(gpu)
+    defer { s.window.orderOut(nil) }
+    s.use(.brush)
+    s.stage.fit()
+    let input = s.stage.input
+    let anchor = input.bounds.center
+    let startZoom = s.stage.zoom
+    let startHUDFrame = s.stage.zoomHUD.frame
+    let startOptionItems = s.root.optionItems.map(ObjectIdentifier.init)
+
+    func keyEvent(_ type: NSEvent.EventType, chars: String, keyCode: UInt16, isRepeat: Bool = false) -> NSEvent {
+        NSEvent.keyEvent(
+            with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: s.window.windowNumber, context: nil, characters: chars,
+            charactersIgnoringModifiers: chars, isARepeat: isRepeat, keyCode: keyCode)!
+    }
+    func mouseEvent(
+        _ type: NSEvent.EventType, _ dx: CGFloat, _ dy: CGFloat, modifiers: NSEvent.ModifierFlags = [],
+        subtype: Int32 = 0, pressure: Float = 0
+    ) -> NSEvent {
+        let pt = input.convert(CGPoint(x: anchor.x + dx, y: anchor.y + dy), to: nil)
+        let ev = NSEvent.mouseEvent(
+            with: type, location: pt, modifierFlags: modifiers,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: s.window.windowNumber, context: nil, eventNumber: 100, clickCount: 1, pressure: pressure)!
+        if subtype == 1, let cg = ev.cgEvent?.copy() {
+            cg.setIntegerValueField(.mouseEventSubtype, value: 1)
+            cg.setDoubleValueField(.mouseEventPressure, value: Double(pressure))
+            cg.setDoubleValueField(.tabletEventPointPressure, value: Double(pressure))
+            if let penEv = NSEvent(cgEvent: cg) { return penEv }
+        }
+        return ev
+    }
+
+    // 1. Holding Z + repeated keyDown events must not switch tools or rebuild bottom options.
+    input.keyDown(with: keyEvent(.keyDown, chars: "z", keyCode: 6, isRepeat: false))
+    for _ in 0..<8 {
+        input.keyDown(with: keyEvent(.keyDown, chars: "z", keyCode: 6, isRepeat: true))
+    }
+    guard s.tool == .brush,
+        s.root.optionItems.map(ObjectIdentifier.init) == startOptionItems
+    else { throw InkError("按住 Z 键重复触发了工具切换或底栏重建") }
+
+    // 2. Dragging down zooms in smoothly, dragging up zooms out, keeping anchor and zoomHUD frame stable.
+    let docAnchorBefore = s.stage.docPoint(anchor)
+    input.mouseDown(with: mouseEvent(.leftMouseDown, 0, 0))
+    for step in stride(from: CGFloat(10), through: 80, by: 10) {
+        input.mouseDragged(with: mouseEvent(.leftMouseDragged, 0, step))
+    }
+    let zoomedIn = s.stage.zoom
+    guard zoomedIn > startZoom * 1.4,
+        s.stage.docPoint(anchor).distance(docAnchorBefore) < 0.25,
+        s.stage.zoomHUD.frame == startHUDFrame,
+        s.root.optionItems.map(ObjectIdentifier.init) == startOptionItems
+    else {
+        throw InkError("按住 Z 向下拖动缩放失败或触发了底栏重建 zoom=\(zoomedIn) start=\(startZoom) hud=\(s.stage.zoomHUD.frame) vs \(startHUDFrame)")
+    }
+
+    input.mouseDragged(with: mouseEvent(.leftMouseDragged, 0, -80))
+    let zoomedOut = s.stage.zoom
+    guard zoomedOut < startZoom * 0.7,
+        s.stage.docPoint(anchor).distance(docAnchorBefore) < 0.25,
+        s.stage.zoomHUD.frame == startHUDFrame
+    else { throw InkError("按住 Z 向上拖动缩小失败 zoom=\(zoomedOut) start=\(startZoom)") }
+
+    input.mouseUp(with: mouseEvent(.leftMouseUp, 0, -80))
+    input.keyUp(with: keyEvent(.keyUp, chars: "z", keyCode: 6))
+    guard s.tool == .brush else { throw InkError("按住 Z 拖动缩放释放后应保留原画笔工具") }
+
+    // 3. Tapping Z without dragging selects .zoom; click without drag steps 1.25x / Option 0.8x.
+    input.keyDown(with: keyEvent(.keyDown, chars: "z", keyCode: 6, isRepeat: false))
+    input.keyUp(with: keyEvent(.keyUp, chars: "z", keyCode: 6))
+    guard s.tool == .zoom else { throw InkError("轻按 Z 未切换到缩放工具") }
+
+    let preClickZoom = s.stage.zoom
+    input.mouseDown(with: mouseEvent(.leftMouseDown, 0, 0))
+    input.mouseUp(with: mouseEvent(.leftMouseUp, 0, 0))
+    guard abs(s.stage.zoom - preClickZoom * 1.25) < 0.001 else {
+        throw InkError("缩放工具单击未放大 1.25x")
+    }
+    input.mouseDown(with: mouseEvent(.leftMouseDown, 0, 0, modifiers: .option))
+    input.mouseUp(with: mouseEvent(.leftMouseUp, 0, 0, modifiers: .option))
+    guard abs(s.stage.zoom - preClickZoom) < 0.01 else {
+        throw InkError("Option+单击未缩小回原倍率")
+    }
+
+    // 4. Stylus tabletPoint packets during .zoom drag scrub smoothly instead of jumping 1.25^N.
+    let preTabletZoom = s.stage.zoom
+    input.tabletPoint(with: mouseEvent(.leftMouseDragged, 0, 0, subtype: 1, pressure: 0.5))
+    for step in stride(from: CGFloat(10), through: 40, by: 10) {
+        input.tabletPoint(with: mouseEvent(.leftMouseDragged, 0, step, subtype: 1, pressure: 0.5))
+    }
+    let postTabletZoom = s.stage.zoom
+    input.tabletPoint(with: mouseEvent(.leftMouseDragged, 0, 40, subtype: 1, pressure: 0))
+    let expectedTabletZoom = preTabletZoom * exp(40 * 0.007)
+    guard abs(postTabletZoom - expectedTabletZoom) < 0.05 else {
+        throw InkError("数位笔拖动缩放应平滑跟随，而非逐包跳变 got=\(postTabletZoom) expected=\(expectedTabletZoom)")
+    }
+
+    // 5. Zooming in and back out must not evict cached tiles below the 256-tile working-set limit.
+    let cb = gpu.command()
+    s.engine.updateCache(cb, in: s.engine.doc.bounds)
+    cb.commit()
+    let cachedCount = s.engine.cache.count
+    let cbZoomed = gpu.command()
+    s.engine.updateCache(cbZoomed, in: CGRect(x: 0, y: 0, width: 128, height: 128))
+    cbZoomed.commit()
+    guard cachedCount <= 256, s.engine.cache.count == cachedCount, s.engine.dirty.isEmpty else {
+        throw InkError("缩放缩小视口时不应清空 256 块以内的合成缓存 count=\(s.engine.cache.count)/\(cachedCount) dirty=\(s.engine.dirty.count)")
+    }
+
+    print("PASS: spring-loaded Z scrub zoom, tabletPoint scrub, stable zoomHUD, and cache retention")
 }

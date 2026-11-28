@@ -244,7 +244,8 @@ final class Workspace: Plane {
             let optW = min(allowedW, max(120, naturalOptW))
             let idealX = round((w - optW) * 0.5)
             let optX = clamp(idealX, minOptX, max(minOptX, maxOptX - optW))
-            options.frame = CGRect(x: optX, y: bottomY, width: optW, height: pillH)
+            let target = CGRect(x: optX, y: bottomY, width: optW, height: pillH)
+            if options.frame != target { options.frame = target }
         } else {
             s.stage.statusHUD.isHidden = true
             let minOptX: CGFloat = bottomPad
@@ -252,7 +253,8 @@ final class Workspace: Plane {
             let maxOptW = max(1, maxOptX - minOptX)
             let optW = min(maxOptW, max(120, naturalOptW))
             let optX = round(minOptX + max(0, (maxOptW - optW) * 0.5))
-            options.frame = CGRect(x: optX, y: bottomY, width: optW, height: pillH)
+            let target = CGRect(x: optX, y: bottomY, width: optW, height: pillH)
+            if options.frame != target { options.frame = target }
         }
         layoutOptionItems(availOptW: availOptW)
     }
@@ -1704,7 +1706,7 @@ final class Studio: NSObject, NSWindowDelegate {
                 return true
             }
             if let t = Tool.allCases.first(where: { !$0.isFillTool && $0.key.lowercased() == ch }) {
-                use(t)
+                if !event.isARepeat && t != tool { use(t) }
                 return true
             }
             if [123, 124, 125, 126].contains(event.keyCode), [Tool.move, .transform].contains(tool),
