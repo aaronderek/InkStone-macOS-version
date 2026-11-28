@@ -329,18 +329,20 @@ extension Studio {
         item(view, "向左旋转 15°    ,") { self.stage.rotateBy(-.pi / 12) }
         item(view, "向右旋转 15°    .") { self.stage.rotateBy(.pi / 12) }
         item(view, "重置旋转与翻转    \\") { self.stage.resetViewOrientation() }
-        let viewDelegate = MenuStateDelegate { [weak self] in
-            guard let self else { return }
-            flipHItem.state = self.stage.flippedH ? .on : .off
-            flipVItem.state = self.stage.flippedV ? .on : .off
-        }
-        view.delegate = viewDelegate
-        objc_setAssociatedObject(view, "InkstoneMenuDelegate", viewDelegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         view.addItem(.separator())
         item(view, "显示或隐藏检查器", "i", [.command, .option]) { self.toggleInspector() }
         for kind in StudioPanel.allCases {
             item(view, "悬浮" + kind.title) { self.panels.detach(kind) }
         }
+        let referenceItem = item(view, "参考图") { self.showReferenceWindow() }
+        let viewDelegate = MenuStateDelegate { [weak self] in
+            guard let self else { return }
+            flipHItem.state = self.stage.flippedH ? .on : .off
+            flipVItem.state = self.stage.flippedV ? .on : .off
+            referenceItem.state = self.isReferenceWindowVisible ? .on : .off
+        }
+        view.delegate = viewDelegate
+        objc_setAssociatedObject(view, "InkstoneMenuDelegate", viewDelegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         item(view, "自定工具栏…") { self.window.runToolbarCustomizationPalette(nil) }
         item(view, "进入或退出全屏", "f", [.command, .control]) { self.window.toggleFullScreen(nil) }
         attach(view)
