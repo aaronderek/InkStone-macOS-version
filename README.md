@@ -7,7 +7,7 @@
 **为 Apple 芯片 Mac 打造的原生 Metal 绘画应用**  
 38 波段光谱颜料混色 · 亚毫秒级 GPU 笔刷引擎 · macOS 原生 Liquid Glass 工作区
 
-[![Release](https://img.shields.io/badge/Release-v1.1.0-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.1.1-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
 [![Tech](https://img.shields.io/badge/Swift%205-Metal%20%2B%20AppKit-f05138?style=flat-square)](#从源码构建与验证)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
@@ -24,12 +24,12 @@
 
 ## 下载与安装
 
-前往 **[GitHub Releases](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)** 下载最新发行版（当前版本 **v1.1.0**）：
+前往 **[GitHub Releases](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)** 下载最新发行版（当前版本 **v1.1.1**）：
 
 | 安装包格式 | 适用场景 | 安装方式 |
 | --- | --- | --- |
-| **`InkStone-1.1.0-macOS-arm64.dmg`** | 推荐下载 | 双击挂载磁盘映像，将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
-| **`InkStone-1.1.0-macOS-arm64.zip`** | 压缩包直装 | 解压后将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
+| **`InkStone-1.1.1-macOS-arm64.dmg`** | 推荐下载 | 双击挂载磁盘映像，将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
+| **`InkStone-1.1.1-macOS-arm64.zip`** | 压缩包直装 | 解压后将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
 
 ### 系统要求
 
@@ -141,6 +141,7 @@
 | 柳叶笔、切换柳叶铺色/擦除 | `K`、`⇧K` |
 | 套索、魔棒、移动、自由变换 | `L`、`W`、`V`、`⌘T` |
 | 临时取色、画布平移 | 按住 `Option`、按住 `空格` 拖动 |
+| 平滑缩放画布视图、切换缩放工具 | 按住 `Z` 上下/左右拖动、轻按 `Z` |
 | 连续旋转画布视图、回正 | 按住 `R` 绕画布中心拖动、反斜杠 `\` |
 | 视图水平 / 垂直翻转、旋转 ±15° | `F` / `⇧F`、`,` / `.` |
 | 笔尖大小（8 次步进翻倍/减半）、不透明度 | `[` 和 `]`、数字 `1`–`9` 或 `0` |
