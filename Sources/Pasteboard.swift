@@ -64,44 +64,17 @@ extension CanvasInput {
             x = clamp(pos[0], 0, d.width - 1)
             y = clamp(pos[1], 0, d.height - 1)
         }
-        guard
-            let ctx = CGContext(
-                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-            let base = ctx.data
-        else { return }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        let rect = CGRect(x: x, y: y, width: w, height: h)
-        let cb = engine.gpu.command()
-        var layer = Layer(info: LayerInfo(name: "粘贴图层", kind: .paint))
-        for k in keys(in: rect, canvas: d.bounds) {
-            let out = engine.gpu.texture()
-            engine.gpu.fill(out, .zero, cb)
-            layer.tiles[k] = out
+        do {
+            let raster = try ImagePlacement.rasterize(image, width: w, height: h, colorSpace: d.colorSpace)
+            try engine.insertRasterLayer(
+                raster,
+                name: "粘贴图层",
+                at: (x, y),
+                undoLabel: "粘贴",
+                allowMaskPaste: true
+            )
+        } catch {
+            studio.note("无法粘贴图像：" + error.localizedDescription)
         }
-        cb.commit()
-        cb.waitUntilCompleted()
-        for (k, t) in layer.tiles {
-            let r = k.rect.intersection(rect).intersection(d.bounds)
-            let off = (Int(r.minY) - y) * w + Int(r.minX) - x
-            t.replace(
-                region: MTLRegionMake2D(Int(r.minX - k.rect.minX), Int(r.minY - k.rect.minY), Int(r.width), Int(r.height)),
-                mipmapLevel: 0, withBytes: base.advanced(by: off * 4), bytesPerRow: w * 4)
-        }
-        if engine.doc.editingMask {
-            engine.pasteIntoLayerMask(layer.tiles)
-            return
-        }
-        engine.change("粘贴") { doc in
-            let parent = doc.layers[doc.active]!.info.kind == .group ? doc.active : doc.parent(of: doc.active)
-            var siblings = doc.children(parent)
-            siblings.insert(layer.info.id, at: siblings.firstIndex(of: doc.active).map { $0 + 1 } ?? siblings.count)
-            doc.setChildren(siblings, of: parent)
-            doc.layers[layer.info.id] = layer
-            doc.active = layer.info.id
-        }
-        engine.mask = nil
-        engine.onCanvas?()
-        engine.onState?()
     }
 }

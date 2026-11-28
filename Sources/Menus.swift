@@ -138,6 +138,7 @@ extension Studio {
                 self.openPanel()
             }
         }
+        let placeImageItem = item(file, "添加图片为图层…") { self.placeImagePanel() }
         let propsItem = item(file, "画布属性…") { self.showCanvasPropertiesSheet() }
         let renameItem = item(file, "重命名作品…") { self.documentToolbar.renameFromTitle() }
         let returnGalleryItem = item(file, "返回作品库", "g", [.command, .shift]) { self.returnToGallery() }
@@ -161,6 +162,7 @@ extension Studio {
             guard let self else { return }
             let studioVisible = self.window?.isVisible == true
             let galleryKey = self.gallery?.window?.isKeyWindow == true
+            placeImageItem.isEnabled = studioVisible && !galleryKey
             propsItem.isEnabled = studioVisible && !galleryKey
             renameItem.isEnabled = studioVisible && !galleryKey
             returnGalleryItem.isEnabled = studioVisible

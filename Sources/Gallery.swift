@@ -1584,7 +1584,7 @@ final class GalleryGridView: NSView {
     // MARK: Drag & Drop Destination
 
     private static let supportedDropExtensions: Set<String> = [
-        "inkstone", "psd", "png", "jpg", "jpeg", "tif", "tiff", "heic",
+        "inkstone", "psd", "png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp", "heic",
     ]
 
     private func draggedProjectID(from info: NSDraggingInfo) -> UUID? {
@@ -2413,6 +2413,8 @@ final class GalleryController: NSWindowController, NSWindowDelegate, NSToolbarDe
             .png,
             .jpeg,
             .tiff,
+            .bmp,
+            .webP,
             .heic,
         ]
         let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
