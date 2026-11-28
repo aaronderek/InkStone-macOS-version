@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 private final class PresetCell: NSTableCellView {
     let nameLabel = Theme.label("", 12, .medium)
@@ -96,6 +97,8 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     private var saveButton: ActionButton!
     private var manage: ActionButton!
     private let queue = DispatchQueue(label: "com.inkstone.library-previews", qos: .userInitiated)
+    private let importQueue = DispatchQueue(label: "com.inkstone.brush-import", qos: .userInitiated)
+    private var isImporting = false
     private var previews: [String: (BrushPreviewKey, NSImage?)] = [:]
     private var inFlight: [String: BrushPreviewKey] = [:]
     private let folders = BrushPresetGroup.allCases.map { BrushLibraryItem(.folder($0)) }
@@ -316,8 +319,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     }
 
     private func updateManageButton() {
-        let preset = studio.selectedPreset
-        manage.isEnabled = preset.group == .custom && row(forPresetID: preset.id) != nil
+        manage.isEnabled = !isImporting
     }
 
     private func children(of item: Any?) -> [BrushLibraryItem] {
@@ -463,12 +465,117 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     }
 
     private func showManageMenu() {
-        let preset = studio.selectedPreset
-        guard preset.group == .custom else { return }
         let menu = NSMenu()
-        studio.item(menu, "重命名…") { [weak self] in self?.namePreset(renaming: preset) }
-        studio.item(menu, "删除笔刷…") { [weak self] in self?.confirmDelete(preset) }
+        studio.item(menu, "导入外部笔刷…") { [weak self] in self?.importExternalBrushes() }
+        let preset = studio.selectedPreset
+        if preset.group == .custom && row(forPresetID: preset.id) != nil {
+            menu.addItem(.separator())
+            studio.item(menu, "重命名…") { [weak self] in self?.namePreset(renaming: preset) }
+            studio.item(menu, "删除笔刷…") { [weak self] in self?.confirmDelete(preset) }
+        }
         menu.popUp(positioning: nil, at: CGPoint(x: 0, y: manage.bounds.height), in: manage)
+    }
+
+    func importExternalBrushes() {
+        guard !isImporting else {
+            studio.note("正在导入笔刷，请稍候")
+            return
+        }
+        if let healthError = studio.presetStore.storeHealthError() {
+            studio.alert(healthError)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "导入外部笔刷"
+        panel.message = "可多选 .abr、.sut、.brush 或 .brushset 笔刷文件。"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        let types = ["abr", "sut", "brush", "brushset"].compactMap { UTType(filenameExtension: $0) }
+        if !types.isEmpty { panel.allowedContentTypes = types }
+        let host = window ?? studio.window
+        let beginImport: ([URL]) -> Void = { [weak self] urls in
+            guard let self, !urls.isEmpty else { return }
+            self.runBrushImport(urls: urls)
+        }
+        if let host {
+            panel.beginSheetModal(for: host) { response in
+                guard response == .OK else { return }
+                beginImport(panel.urls)
+            }
+        } else if panel.runModal() == .OK {
+            beginImport(panel.urls)
+        }
+    }
+
+    private func runBrushImport(urls: [URL]) {
+        isImporting = true
+        updateManageButton()
+        let store = studio.presetStore
+        importQueue.async { [weak self] in
+            let result = Result { () throws -> BrushImportBatch in
+                let batch = try BrushImporter.readBrushFiles(urls)
+                if !batch.presets.isEmpty {
+                    try store.append(batch.presets)
+                }
+                return batch
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isImporting = false
+                self.updateManageButton()
+                switch result {
+                case let .failure(error):
+                    self.studio.alert(error)
+                case let .success(batch):
+                    if batch.report.imported > 0 {
+                        self.studio.workspaceState.expandedBrushGroups = self.expandedFolders.union([.custom])
+                        self.search.stringValue = ""
+                        if let firstID = batch.report.firstID, let firstPreset = self.studio.presetStore.preset(id: firstID) {
+                            self.studio.selectPreset(firstPreset)
+                        }
+                        self.reload()
+                        if let firstID = batch.report.firstID, let row = self.row(forPresetID: firstID) {
+                            self.table.scrollRowToVisible(row)
+                        }
+                    }
+                    self.presentImportReport(batch.report)
+                }
+            }
+        }
+    }
+
+    private func presentImportReport(_ report: BrushImportReport) {
+        let alert = NSAlert()
+        if report.imported > 0 && report.failedFiles == 0 && report.skippedPresets == 0 {
+            alert.alertStyle = .informational
+            alert.messageText = "已导入 \(report.imported) 支笔刷"
+        } else if report.imported > 0 {
+            alert.alertStyle = .informational
+            alert.messageText = "笔刷导入完成（成功 \(report.imported) 支）"
+        } else {
+            alert.alertStyle = .warning
+            alert.messageText = "未能导入任何笔刷"
+        }
+        var lines: [String] = []
+        var summaryParts = ["已导入 \(report.imported) 支"]
+        if report.skippedPresets > 0 { summaryParts.append("跳过 \(report.skippedPresets) 项") }
+        if report.failedFiles > 0 { summaryParts.append("失败 \(report.failedFiles) 个文件") }
+        lines.append(summaryParts.joined(separator: "，") + "。")
+        if report.hasApproximationNote {
+            lines.append(BrushImportReport.approximationNote)
+        }
+        if !report.details.isEmpty {
+            lines.append("")
+            lines.append(contentsOf: report.details)
+        }
+        alert.informativeText = lines.joined(separator: "\n")
+        alert.addButton(withTitle: "好")
+        if let host = window ?? studio.window {
+            alert.beginSheetModal(for: host)
+        } else {
+            alert.runModal()
+        }
     }
 
     private func confirmDelete(_ preset: BrushPreset) {

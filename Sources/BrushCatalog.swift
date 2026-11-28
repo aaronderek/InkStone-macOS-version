@@ -41,7 +41,39 @@ struct BrushPreset: Identifiable, Equatable, Codable {
     let id: String
     var title: String
     let group: BrushPresetGroup
+    var folderPath: String?
     let recipe: BrushRecipe
+
+    init(id: String, title: String, group: BrushPresetGroup, folderPath: String? = nil, recipe: BrushRecipe) {
+        self.id = id
+        self.title = title
+        self.group = group
+        self.folderPath = Self.cleanedFolderPath(folderPath)
+        self.recipe = recipe
+    }
+
+    static func cleanedFolderPath(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let segments = raw.split(separator: "/")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return segments.isEmpty ? nil : segments.joined(separator: "/")
+    }
+
+    static func normalizeFolderPath(_ raw: String) throws -> String? {
+        var segments: [String] = []
+        for piece in raw.split(separator: "/", omittingEmptySubsequences: false) {
+            let name = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty { continue }
+            if segments.count >= 32 || name.utf8.count > 512
+                || name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+            {
+                throw BrushPresetStoreError.invalidFolderPath
+            }
+            segments.append(name)
+        }
+        return segments.isEmpty ? nil : segments.joined(separator: "/")
+    }
 }
 
 enum BrushCatalog {
@@ -161,58 +193,135 @@ enum BrushCatalog {
 enum BrushPresetStoreError: LocalizedError {
     case emptyTitle
     case missingCustomPreset
+    case invalidFolderPath
+    case missingFolder
+    case corruptedStore(String)
 
     var errorDescription: String? {
         switch self {
         case .emptyTitle: return "请输入笔刷名称。"
         case .missingCustomPreset: return "找不到这支自定义笔刷。"
+        case .invalidFolderPath: return "笔刷文件夹名称或层级超出范围。"
+        case .missingFolder: return "找不到该自定义文件夹。"
+        case let .corruptedStore(reason):
+            return "自定义笔刷库文件已损坏（\(reason)）。已保留原始文件，未执行覆盖。"
         }
+    }
+}
+
+private struct BrushCatalogArchive: Codable {
+    var presets: [BrushPreset]
+    var folders: [String]
+
+    init(presets: [BrushPreset] = [], folders: [String] = []) {
+        self.presets = presets
+        self.folders = folders
     }
 }
 
 struct BrushPresetStore {
     private static let key = "inkstone.custom-brushes"
     private static let writeLock = NSLock()
-    private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
+    private enum Storage {
+        case file(URL, legacyDefaults: UserDefaults?)
+        case defaults(UserDefaults)
     }
 
-    var presets: [BrushPreset] { (try? read()) ?? [] }
+    static var defaultFileURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("Inkstone", isDirectory: true)
+            .appendingPathComponent("custom_brushes.json", isDirectory: false)
+    }
+
+    private let storage: Storage
+
+    init(defaults: UserDefaults = .standard) {
+        if defaults === UserDefaults.standard {
+            storage = .file(Self.defaultFileURL, legacyDefaults: defaults)
+        } else {
+            storage = .defaults(defaults)
+        }
+    }
+
+    init(fileURL: URL) {
+        storage = .file(fileURL, legacyDefaults: nil)
+    }
+
+    var presets: [BrushPreset] { (try? loadPresets()) ?? [] }
+
+    func loadPresets() throws -> [BrushPreset] {
+        Self.writeLock.lock()
+        defer { Self.writeLock.unlock() }
+        return try readArchiveUnlocked().presets
+    }
+
+    func storeHealthError() -> Error? {
+        Self.writeLock.lock()
+        defer { Self.writeLock.unlock() }
+        do {
+            _ = try readArchiveUnlocked()
+            return nil
+        } catch {
+            return error
+        }
+    }
 
     func preset(id: String) -> BrushPreset? {
         BrushCatalog.factory.first { $0.id == id } ?? presets.first { $0.id == id }
     }
 
     @discardableResult
-    func add(title: String, recipe: BrushRecipe) throws -> BrushPreset {
+    func add(title: String, recipe: BrushRecipe, folderPath: String? = nil) throws -> BrushPreset {
+        let normalizedFolder = try folderPath.flatMap { try BrushPreset.normalizeFolderPath($0) }
         let preset = BrushPreset(
-            id: "custom.\(UUID().uuidString)", title: try validatedTitle(title), group: .custom, recipe: recipe)
-        return try change { presets in
-            presets.append(preset)
+            id: "custom.\(UUID().uuidString)",
+            title: try validatedTitle(title),
+            group: .custom,
+            folderPath: normalizedFolder,
+            recipe: recipe
+        )
+        return try changeArchive { archive in
+            archive.presets.append(preset)
             return preset
+        }
+    }
+
+    func append(_ newPresets: [BrushPreset]) throws {
+        guard !newPresets.isEmpty else { return }
+        try changeArchive { archive in
+            for item in newPresets {
+                let normalizedFolder = try item.folderPath.flatMap { try BrushPreset.normalizeFolderPath($0) }
+                let copy = BrushPreset(
+                    id: item.id,
+                    title: item.title,
+                    group: item.group,
+                    folderPath: normalizedFolder,
+                    recipe: item.recipe
+                )
+                archive.presets.append(copy)
+            }
         }
     }
 
     @discardableResult
     func rename(id: String, title: String) throws -> BrushPreset {
         let title = try validatedTitle(title)
-        return try change { presets in
-            guard let index = presets.firstIndex(where: { $0.id == id }) else {
+        return try changeArchive { archive in
+            guard let index = archive.presets.firstIndex(where: { $0.id == id }) else {
                 throw BrushPresetStoreError.missingCustomPreset
             }
-            presets[index].title = title
-            return presets[index]
+            archive.presets[index].title = title
+            return archive.presets[index]
         }
     }
 
     func remove(id: String) throws {
-        try change { presets in
-            guard let index = presets.firstIndex(where: { $0.id == id }) else {
+        try changeArchive { archive in
+            guard let index = archive.presets.firstIndex(where: { $0.id == id }) else {
                 throw BrushPresetStoreError.missingCustomPreset
             }
-            presets.remove(at: index)
+            archive.presets.remove(at: index)
         }
     }
 
@@ -222,17 +331,72 @@ struct BrushPresetStore {
         return name
     }
 
-    private func read() throws -> [BrushPreset] {
-        guard let data = defaults.data(forKey: Self.key) else { return [] }
-        return try JSONDecoder().decode([BrushPreset].self, from: data)
+    private func decodeArchive(from data: Data) throws -> BrushCatalogArchive {
+        let decoder = JSONDecoder()
+        if let archive = try? decoder.decode(BrushCatalogArchive.self, from: data) {
+            return archive
+        }
+        do {
+            let legacy = try decoder.decode([BrushPreset].self, from: data)
+            return BrushCatalogArchive(presets: legacy, folders: [])
+        } catch {
+            throw BrushPresetStoreError.corruptedStore(error.localizedDescription)
+        }
     }
 
-    private func change<Result>(_ mutation: (inout [BrushPreset]) throws -> Result) throws -> Result {
+    private func readArchiveUnlocked() throws -> BrushCatalogArchive {
+        switch storage {
+        case let .file(url, legacyDefaults):
+            if FileManager.default.fileExists(atPath: url.path) {
+                let data = try Data(contentsOf: url)
+                return try decodeArchive(from: data)
+            }
+            if let legacyData = legacyDefaults?.data(forKey: Self.key) {
+                return try decodeArchive(from: legacyData)
+            }
+            return BrushCatalogArchive()
+        case let .defaults(defaults):
+            guard let data = defaults.data(forKey: Self.key) else { return BrushCatalogArchive() }
+            return try decodeArchive(from: data)
+        }
+    }
+
+    private func writeArchiveUnlocked(_ archive: BrushCatalogArchive) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(archive)
+        switch storage {
+        case let .file(url, _):
+            let dir = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let tmp = dir.appendingPathComponent(".custom_brushes.\(UUID().uuidString).tmp")
+            do {
+                try data.write(to: tmp, options: [])
+                if let handle = try? FileHandle(forUpdating: tmp) {
+                    try? handle.synchronize()
+                    try? handle.close()
+                }
+                if Darwin.rename(tmp.path, url.path) != 0 {
+                    if let code = POSIXErrorCode(rawValue: errno) {
+                        throw POSIXError(code)
+                    }
+                    throw InkError("无法原子替换自定义笔刷库。")
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tmp)
+                throw error
+            }
+        case let .defaults(defaults):
+            defaults.set(data, forKey: Self.key)
+        }
+    }
+
+    private func changeArchive<Result>(_ mutation: (inout BrushCatalogArchive) throws -> Result) throws -> Result {
         Self.writeLock.lock()
         defer { Self.writeLock.unlock() }
-        var presets = try read()
-        let result = try mutation(&presets)
-        defaults.set(try JSONEncoder().encode(presets), forKey: Self.key)
+        var archive = try readArchiveUnlocked()
+        let result = try mutation(&archive)
+        try writeArchiveUnlocked(archive)
         return result
     }
 }
