@@ -995,7 +995,7 @@ func verifyWindow(_ gpu: GPU) throws {
     guard s.engine.doc.layers.count == 3 else { throw InkError("粘贴没有创建图层") }
     s.engine.undo()
     let row = s.inspector.rows.first { $0.id == s.engine.doc.active }!
-    let thumb = row.convert(CGPoint(x: 49, y: 15), to: nil)
+    let thumb = row.convert(row.thumbBox.center, to: nil)
     let ctrl = NSEvent.mouseEvent(
         with: .rightMouseDown, location: thumb, modifierFlags: .control, timestamp: ProcessInfo.processInfo.systemUptime,
         windowNumber: s.window.windowNumber, context: nil, eventNumber: 12, clickCount: 1, pressure: 0)!
