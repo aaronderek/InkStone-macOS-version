@@ -2388,10 +2388,10 @@ private func testSketchBrushPresets(_ g: GPU, _ c: inout Check) throws {
         sideSoft.width > firmSoft.width * 1.7, "结构铅笔倾斜时保持细线，另外两款可用侧锋铺灰")
 }
 private func testAboutCredits(_ c: inout Check) throws {
-    try c.test(AppCredits.version() == "1.0.1", "AppCredits 版本号应为 1.0.1")
+    try c.test(AppCredits.version() == "1.1.0", "AppCredits 版本号应为 1.1.0")
     try c.test(
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) == "1.0.1",
-        "Info.plist CFBundleShortVersionString 应为 1.0.1"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) == "1.1.0",
+        "Info.plist CFBundleShortVersionString 应为 1.1.0"
     )
     try c.test(AppCredits.copyright() == "© TigerMaxxin 2026", "AppCredits 版权信息应为 © TigerMaxxin 2026")
     try c.test(
@@ -2409,7 +2409,7 @@ private func testAboutCredits(_ c: inout Check) throws {
     _ = NSApplication.shared
     let about = AboutWindowController()
     try c.test(about.window != nil, "关于窗口应成功创建")
-    try c.test(about.versionText == "版本 1.0.1", "关于窗口应显示版本 1.0.1")
+    try c.test(about.versionText == "版本 1.1.0", "关于窗口应显示版本 1.1.0")
     try c.test(about.copyrightText == "© TigerMaxxin 2026", "关于窗口应显示 © TigerMaxxin 2026")
     let labels = about.window?.contentView?.subviews.compactMap { view -> [String] in
         if let tf = view as? NSTextField { return [tf.stringValue] }
