@@ -155,7 +155,7 @@ enum Brush: Int, CaseIterable, Codable {
     case hard, air, nineteen, bristle, pencil
     var title: String { ["硬边圆", "喷枪", "19 号笔刷", "实感鬃毛", "石墨铅笔"][rawValue] }
     var defaultSize: CGFloat { [36, 128, 19, 64, 8][rawValue] }
-    var spacing: CGFloat { [0.10, 0.12, 0.12, 0.10, 0.105][rawValue] }
+    var spacing: CGFloat { [0.10, 0.10, 0.12, 0.10, 0.105][rawValue] }
 }
 enum Tool: String, CaseIterable {
     case brush, smudge, eraser, willow, bucket, gradient, picker, lasso, wand, move, transform, hand, zoom
@@ -426,9 +426,9 @@ struct BrushProfile: Equatable, Hashable, Codable {
         case .air:
             return BrushProfile(
                 tipShape: .round, hardness: 0.0, roundness: 1.0, angle: 0, followDirection: false,
-                spacing: 0.12, flow: 0.35,
-                pressureSizeEnabled: true, sizePressureMin: 0.56, sizePressureCurve: 1.0,
-                pressureFlowEnabled: true, flowPressureMin: 0.15, flowPressureCurve: 1.0,
+                spacing: 0.10, flow: 0.35,
+                pressureSizeEnabled: false, sizePressureMin: 0.56, sizePressureCurve: 1.0,
+                pressureFlowEnabled: true, flowPressureMin: 0.12, flowPressureCurve: 1.15,
                 tiltEnabled: false, smoothing: 0.0)
         case .nineteen:
             return BrushProfile(
@@ -544,7 +544,7 @@ struct StrokeSampler {
     mutating func setViewScale(_ zoom: CGFloat) {
         viewScale = Float(clamp(zoom, 0.0125, 32))
     }
-    private func dab(_ s: Sample, angle: Float, elapsed: Double) -> Dab {
+    private func dab(_ s: Sample, angle: Float, holdElapsed: Double? = nil) -> Dab {
         let p = clamp(s.pressure, 0.001, 1)
         let brush = tool == .eraser ? Brush.hard : settings.brush
         var (width, aspect) = profile.tipScale(for: brush, pressure: p, tilt: s.tilt)
@@ -553,8 +553,14 @@ struct StrokeSampler {
             : 1.0
         var flow: Float
         if brush == .air && tool != .eraser {
-            let rate = 0.4 + 2.4 * (profile.pressureFlowEnabled ? p : 1)
-            flow = clamp((1 - exp(-Float(elapsed) * rate)) * (profile.flow / 0.35), 0.001, 1.0)
+            if let holdElapsed {
+                let effective = clamp(profile.flow * flowFactor, 0.005, 1.0)
+                flow = clamp(1 - exp(-Float(holdElapsed) * (3.2 * effective)), 0.001, 1.0)
+            } else {
+                let base = clamp(profile.flow * flowFactor, 0.002, 0.99)
+                let sp = clamp(profile.spacing, 0.02, 1.50)
+                flow = clamp(1 - pow(1 - base, sp / 0.51), 0.001, 1.0)
+            }
         } else if brush == .nineteen && tool != .eraser {
             let base = clamp(profile.flow * flowFactor, 0.01, 0.99)
             // The shallow tip puts less of each overlapping dab in contact with the stroke.
@@ -589,7 +595,7 @@ struct StrokeSampler {
         return max(0.55, CGFloat(span) * sp)
     }
     private mutating func startDab(_ s: Sample, angle: Float) -> Dab {
-        let first = dab(s, angle: angle, elapsed: 1.0 / 60.0)
+        let first = dab(s, angle: angle)
         lastDabTime = s.time
         remaining = spacing(first)
         return first
@@ -704,9 +710,7 @@ struct StrokeSampler {
                 pressure: start.pressure + (end.pressure - start.pressure) * ft,
                 tilt: start.tilt + (end.tilt - start.tilt) * ft, time: start.time + (end.time - start.time) * t,
                 roll: start.roll + rollDelta * ft)
-            let d = dab(
-                sample, angle: startAngle + (lastAngle - startAngle) * ft,
-                elapsed: clamp(sample.time - (lastDabTime ?? start.time), 0.00001, 0.25))
+            let d = dab(sample, angle: startAngle + (lastAngle - startAngle) * ft)
             lastDabTime = sample.time
             dabs.append(d)
             remaining = spacing(d)
@@ -729,7 +733,7 @@ struct StrokeSampler {
                 CGPoint(x: CGFloat($0.shape.x), y: CGFloat($0.shape.y)).distance(end.point) > 0.25
             } ?? true
             if needsTip {
-                dabs.append(dab(end, angle: lastAngle, elapsed: 0.00001))
+                dabs.append(dab(end, angle: lastAngle))
             }
             return dabs
         }
@@ -746,7 +750,7 @@ struct StrokeSampler {
         let next = max(previous?.time ?? sample.time, lastDabTime ?? sample.time) + dt
         previous?.time = next
         lastDabTime = next
-        dabs.append(dab(sample, angle: lastAngle, elapsed: dt))
+        dabs.append(dab(sample, angle: lastAngle, holdElapsed: dt))
         return dabs
     }
 }

@@ -60,7 +60,7 @@ private func testEraser(_ gpu: GPU, _ check: inout Check) throws {
 
     eraser.hardness = 0
     let soft = erase(eraser, pressure: 0.2)
-    try check.test(soft.edge > wide.edge + 80 && soft.edge < 240 && soft.center == wide.center,
+    try check.test(soft.edge > wide.edge + 80 && soft.edge < 240 && abs(soft.center - wide.center) <= 1,
                    "0% 硬度应保留柔和边缘和同样的中心擦除量")
 
     eraser.hardness = 1
@@ -268,6 +268,199 @@ private func testBrushes(_ g: GPU, _ c: inout Check) throws {
     e.paint((0..<40).flatMap { _ in p.airHold(q, elapsed: 0.02) })
     e.endStroke()
     try c.test(rgba(e, 50, 45)[3] > first + 80, "喷枪静止积色")
+}
+private func testAirbrushModernization(_ g: GPU, _ c: inout Check) throws {
+    // 1. Default airbrush disables pressureSizeEnabled and preserves constant radius across pressures.
+    let airDefault = BrushProfile.defaultProfile(for: .air)
+    try c.test(!airDefault.pressureSizeEnabled, "现代喷枪默认应关闭压感控制大小")
+    var sRadius = BrushSettings()
+    sRadius.brush = .air
+    sRadius.size = 128
+    var loSampler = StrokeSampler(sRadius, .brush)
+    var hiSampler = StrokeSampler(sRadius, .brush)
+    let loDab = loSampler.input(Sample(point: CGPoint(x: 64, y: 64), pressure: 0.15, tilt: .zero, time: 0)).first!
+    let hiDab = hiSampler.input(Sample(point: CGPoint(x: 64, y: 64), pressure: 1.0, tilt: .zero, time: 0)).first!
+    try c.test(abs(loDab.shape.z - hiDab.shape.z) < 0.01 && abs(loDab.shape.z - 64) < 0.01,
+               "喷枪默认压感下应保持恒定笔尖半径")
+
+    // 2. Speed invariance: fast (0.15s) vs slow (2.0s) straight stroke at flow 0.35 and 1.0.
+    func straightMass(flow: Float, duration: Double) -> Int {
+        let e = blank(g, 512, 160)
+        var s = BrushSettings()
+        s.brush = .air
+        s.size = 80
+        s.color = InkColor(hex: 0xffffff)
+        s.pigment = false
+        s.profile.flow = flow
+        _ = e.beginStroke(s, .brush)
+        var sampler = StrokeSampler(s, .brush)
+        var all = [Dab]()
+        for i in 0...60 {
+            let t = Double(i) / 60.0
+            all.append(contentsOf: sampler.input(Sample(
+                point: CGPoint(x: 60 + 392 * t, y: 80),
+                pressure: 0.85,
+                tilt: .zero,
+                time: t * duration
+            )))
+        }
+        all.append(contentsOf: sampler.finish())
+        e.paint(all)
+        e.endStroke()
+        let pixels = e.mergedPixels()
+        return stride(from: 3, to: pixels.count, by: 4).reduce(0) { $0 + Int(pixels[$1]) }
+    }
+    for flow: Float in [0.35, 1.0] {
+        let fast = straightMass(flow: flow, duration: 0.15)
+        let slow = straightMass(flow: flow, duration: 2.0)
+        let diff = abs(Double(fast - slow)) / Double(max(1, max(fast, slow)))
+        try c.test(fast > 10_000 && diff < 0.02,
+                   "喷枪行笔速度应保持浓度一致 (flow=\(flow), fast=\(fast), slow=\(slow))")
+    }
+
+    // 3. Zig-zag uniformity: straight midpoint saturates at flow=100% and corner does not form a dark blob.
+    do {
+        let e = blank(g, 900, 600)
+        var s = BrushSettings()
+        s.brush = .air
+        s.size = 160
+        s.opacity = 1.0
+        s.pigment = false
+        s.color = InkColor(hex: 0x000000)
+        s.profile.flow = 1.0
+        let vertices = [
+            CGPoint(x: 150, y: 450),
+            CGPoint(x: 320, y: 150),
+            CGPoint(x: 490, y: 450),
+            CGPoint(x: 660, y: 150),
+        ]
+        _ = e.beginStroke(s, .brush)
+        var sampler = StrokeSampler(s, .brush)
+        var dabs = [Dab]()
+        var time = 0.0
+        for leg in 0..<(vertices.count - 1) {
+            let a = vertices[leg], b = vertices[leg + 1]
+            let steps = 24
+            for i in (leg == 0 ? 0 : 1)...steps {
+                let t = Double(i) / Double(steps)
+                let pt = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+                time += 0.012
+                dabs.append(contentsOf: sampler.input(Sample(point: pt, pressure: 1.0, tilt: .zero, time: time)))
+            }
+        }
+        dabs.append(contentsOf: sampler.finish())
+        e.paint(dabs)
+        e.endStroke()
+        let straightMid = rgba(e, 235, 300)[3]
+        let cornerMid = rgba(e, 320, 150)[3]
+        try c.test(straightMid >= 245 && abs(cornerMid - straightMid) <= 10,
+                   "喷枪折返直段应饱满且拐角不结黑坨 straight=\(straightMid) corner=\(cornerMid)")
+    }
+
+    // 4. Spacing invariance at flow=0.35 across spacing 0.05, 0.10, 0.20.
+    func spacingCenterAlpha(_ spacing: Float) -> Int {
+        let e = blank(g, 420, 160)
+        var s = BrushSettings()
+        s.brush = .air
+        s.size = 100
+        s.color = InkColor(hex: 0x111111)
+        s.pigment = false
+        s.profile.flow = 0.35
+        s.profile.spacing = spacing
+        _ = e.beginStroke(s, .brush)
+        var sampler = StrokeSampler(s, .brush)
+        var dabs = [Dab]()
+        for i in 0...50 {
+            let t = Double(i) / 50.0
+            dabs.append(contentsOf: sampler.input(Sample(
+                point: CGPoint(x: 40 + 340 * t, y: 80),
+                pressure: 1.0,
+                tilt: .zero,
+                time: t * 0.5
+            )))
+        }
+        dabs.append(contentsOf: sampler.finish())
+        e.paint(dabs)
+        e.endStroke()
+        return rgba(e, 210, 80)[3]
+    }
+    let a05 = spacingCenterAlpha(0.05)
+    let a10 = spacingCenterAlpha(0.10)
+    let a20 = spacingCenterAlpha(0.20)
+    try c.test(abs(a05 - a10) <= 4 && abs(a10 - a20) <= 4 && abs(a05 - a20) <= 4,
+               "喷枪改变间距应保持中心浓度一致 (0.05=\(a05), 0.10=\(a10), 0.20=\(a20))")
+
+    // 5. flowPressureMin & flowPressureCurve honored by airbrush.
+    do {
+        var sLowMin = BrushSettings()
+        sLowMin.brush = .air
+        sLowMin.profile.flow = 0.5
+        sLowMin.profile.flowPressureMin = 0.12
+        sLowMin.profile.flowPressureCurve = 1.15
+        var sHighMin = sLowMin
+        sHighMin.profile.flowPressureMin = 0.60
+        var lowMinSampler = StrokeSampler(sLowMin, .brush)
+        var highMinSampler = StrokeSampler(sHighMin, .brush)
+        let dLow = lowMinSampler.input(Sample(point: CGPoint(x: 50, y: 50), pressure: 0.15, tilt: .zero, time: 0)).first!
+        let dHigh = highMinSampler.input(Sample(point: CGPoint(x: 50, y: 50), pressure: 0.15, tilt: .zero, time: 0)).first!
+        try c.test(dHigh.dynamics.z > dLow.dynamics.z * 2.5,
+                   "喷枪应响应最小流量与流量曲线设置 low=\(dLow.dynamics.z) high=\(dHigh.dynamics.z)")
+    }
+
+    // 6. airHold time-step invariance: 40 x 0.02s vs 16 x 0.05s.
+    func holdCenter(count: Int, dt: Double) -> Int {
+        let e = blank(g, 128, 128)
+        var s = BrushSettings()
+        s.brush = .air
+        s.size = 64
+        s.color = InkColor(hex: 0x000000)
+        s.pigment = false
+        let q = Sample(point: CGPoint(x: 64, y: 64), pressure: 0.7, tilt: .zero, time: 0)
+        var sampler = StrokeSampler(s, .brush)
+        _ = e.beginStroke(s, .brush)
+        e.paint(sampler.input(q))
+        e.paint((0..<count).flatMap { _ in sampler.airHold(q, elapsed: dt) })
+        e.endStroke()
+        return rgba(e, 64, 64)[3]
+    }
+    let hold20ms = holdCenter(count: 40, dt: 0.02)
+    let hold50ms = holdCenter(count: 16, dt: 0.05)
+    try c.test(abs(hold20ms - hold50ms) <= 2,
+               "喷枪静止积色应时间步长无关 (40x20ms=\(hold20ms), 16x50ms=\(hold50ms))")
+
+    // 7. Bell falloff & 8-bit anti-banding dithering on single soft dab.
+    do {
+        let e = blank(g, 400, 400)
+        var s = BrushSettings()
+        s.brush = .air
+        s.size = 256
+        s.color = InkColor(hex: 0x000000)
+        s.pigment = false
+        s.profile.hardness = 0.0
+        s.profile.flow = 1.0
+        _ = e.beginStroke(s, .brush)
+        e.paint([Dab(shape: V4(200.5, 200.5, 128, 1), dynamics: V4(0, 1, 1, 0))])
+        e.endStroke()
+        let halfRadiusAlpha = rgba(e, 264, 200)[3]
+        try c.test((126...140).contains(halfRadiusAlpha),
+                   "软笔尖 n=0.5 处应更饱满 alpha=\(halfRadiusAlpha)")
+
+        let pixels = e.mergedPixels()
+        let ringOffsets: [(Int, Int)] = [(65, 0), (63, 16), (60, 25), (56, 33), (52, 39)]
+        var ringAlphas: [Int] = []
+        for (ox, oy) in ringOffsets {
+            for (sx, sy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let coords = oy == 0 ? [(200 + sx * ox, 200)] : [(200 + sx * ox, 200 + sy * oy), (200 + sx * oy, 200 + sy * ox)]
+                for (px, py) in coords {
+                    ringAlphas.append(Int(pixels[(py * 400 + px) * 4 + 3]))
+                }
+            }
+        }
+        let unique = Set(ringAlphas)
+        let span = (ringAlphas.max() ?? 0) - (ringAlphas.min() ?? 0)
+        try c.test(unique.count > 1 && span == 1,
+                   "软笔尖边缘应启用 ±0.5 LSB 抗断层抖动 ring=\(unique.sorted())")
+    }
 }
 private func testBrushParameters(_ g: GPU, _ c: inout Check) throws {
     // 1. Dual pressure toggles (size & flow)
@@ -2388,10 +2581,10 @@ private func testSketchBrushPresets(_ g: GPU, _ c: inout Check) throws {
         sideSoft.width > firmSoft.width * 1.7, "结构铅笔倾斜时保持细线，另外两款可用侧锋铺灰")
 }
 private func testAboutCredits(_ c: inout Check) throws {
-    try c.test(AppCredits.version() == "1.1.1", "AppCredits 版本号应为 1.1.1")
+    try c.test(AppCredits.version() == "1.1.3", "AppCredits 版本号应为 1.1.3")
     try c.test(
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) == "1.1.1",
-        "Info.plist CFBundleShortVersionString 应为 1.1.1"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) == "1.1.3",
+        "Info.plist CFBundleShortVersionString 应为 1.1.3"
     )
     try c.test(AppCredits.copyright() == "© TigerMaxxin 2026", "AppCredits 版权信息应为 © TigerMaxxin 2026")
     try c.test(
@@ -2409,7 +2602,7 @@ private func testAboutCredits(_ c: inout Check) throws {
     _ = NSApplication.shared
     let about = AboutWindowController()
     try c.test(about.window != nil, "关于窗口应成功创建")
-    try c.test(about.versionText == "版本 1.1.1", "关于窗口应显示版本 1.1.1")
+    try c.test(about.versionText == "版本 1.1.3", "关于窗口应显示版本 1.1.3")
     try c.test(about.copyrightText == "© TigerMaxxin 2026", "关于窗口应显示 © TigerMaxxin 2026")
     let labels = about.window?.contentView?.subviews.compactMap { view -> [String] in
         if let tf = view as? NSTextField { return [tf.stringValue] }
@@ -2418,6 +2611,110 @@ private func testAboutCredits(_ c: inout Check) throws {
     try c.test(labels.contains("Spectral.js 3.0.0"), "关于窗口应显示 Spectral.js 3.0.0")
     try c.test(about.licenseText.contains("Copyright (c) 2025 Ronald van Wijnen"),
                "关于窗口许可文本应包含 Spectral.js MIT 许可")
+}
+private func benchmarkAirbrush(_ g: GPU) {
+    let width = 3840, height = 2160
+    let samples: [Sample] = (0..<180).map { i in
+        let t = Double(i) / 179.0
+        let x = 520.0 + 2800.0 * t
+        let y = 1080.0 + 360.0 * sin(t * 5.0 * Double.pi)
+        let p = Float(0.25 + 0.70 * sin(t * Double.pi))
+        return Sample(point: CGPoint(x: x, y: y), pressure: p, tilt: .zero, time: t * 1.5)
+    }
+
+    func runGPUCase(_ label: String, size: CGFloat, flow: Float, pigment: Bool, prefill: Bool) {
+        var settings = BrushSettings()
+        settings.brush = .air
+        settings.size = size
+        settings.opacity = 1.0
+        settings.pigment = pigment
+        settings.color = InkColor(hex: 0x1a1a1a)
+        settings.profile.flow = flow
+
+        func executeOne() -> (ms: Double, dabs: Int) {
+            let e = Engine(g, width: width, height: height)
+            e.replace(.blank(width, height, paper: false))
+            if prefill {
+                e.editPixels(fill: InkColor(hex: 0xE8D8C8))
+            }
+            g.sync()
+            var sampler = StrokeSampler(settings, .brush)
+            var dabCount = 0
+            let t0 = CFAbsoluteTimeGetCurrent()
+            _ = e.beginStroke(settings, .brush)
+            for s in samples {
+                let dabs = sampler.input(s)
+                if !dabs.isEmpty {
+                    dabCount += dabs.count
+                    e.paint(dabs)
+                }
+            }
+            let tail = sampler.finish()
+            if !tail.isEmpty {
+                dabCount += tail.count
+                e.paint(tail)
+            }
+            e.endStroke()
+            g.sync()
+            let dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            return (dt, dabCount)
+        }
+
+        _ = executeOne() // warm-up
+        var totalMs = 0.0
+        var dabs = 0
+        let runs = 5
+        for _ in 0..<runs {
+            let r = executeOne()
+            totalMs += r.ms
+            dabs = r.dabs
+        }
+        let avgMs = totalMs / Double(runs)
+        let msPerDab = avgMs / Double(max(1, dabs))
+        let msPer120HzFrame = avgMs / (1.5 * 120.0)
+        print(String(format: "BENCH %-40s | dabs=%4d | total=%7.2f ms | ms/dab=%.4f | 120Hz=%.3f ms/frame",
+                     (label as NSString).utf8String!, dabs, avgMs, msPerDab, msPer120HzFrame))
+    }
+
+    print("=== Airbrush Benchmark (3840x2160, ~4560px zig-zag, 180 samples / 1.5s) ===")
+    runGPUCase("512px blank (flow=100%, pigment=off)", size: 512, flow: 1.0, pigment: false, prefill: false)
+    runGPUCase("512px blank (flow=100%, pigment=on)", size: 512, flow: 1.0, pigment: true, prefill: false)
+    runGPUCase("512px opaque-layer (flow=35%, pigment=off)", size: 512, flow: 0.35, pigment: false, prefill: true)
+    runGPUCase("512px opaque-layer (flow=35%, pigment=on)", size: 512, flow: 0.35, pigment: true, prefill: true)
+    runGPUCase("128px default (flow=35%, pigment=on)", size: 128, flow: 0.35, pigment: true, prefill: false)
+
+    var cpuSettings = BrushSettings()
+    cpuSettings.brush = .air
+    cpuSettings.size = 512
+    var cpuSamples: [Sample] = []
+    cpuSamples.reserveCapacity(10_000)
+    for i in 0..<10_000 {
+        let t = Double(i) / 9999.0
+        cpuSamples.append(Sample(
+            point: CGPoint(x: 200.0 + 3400.0 * t, y: 1080.0 + 400.0 * sin(t * 20.0)),
+            pressure: Float(0.2 + 0.8 * abs(sin(t * 10.0))),
+            tilt: .zero,
+            time: t * 2.0
+        ))
+    }
+    do {
+        var warm = StrokeSampler(cpuSettings, .brush)
+        for s in cpuSamples { _ = warm.input(s) }
+        _ = warm.finish()
+    }
+    var cpuTotalMs = 0.0
+    var cpuDabs = 0
+    for _ in 0..<5 {
+        var sampler = StrokeSampler(cpuSettings, .brush)
+        var count = 0
+        let t0 = CFAbsoluteTimeGetCurrent()
+        for s in cpuSamples { count += sampler.input(s).count }
+        count += sampler.finish().count
+        cpuTotalMs += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        cpuDabs = count
+    }
+    print(String(format: "BENCH %-40s | dabs=%4d | total=%7.3f ms | 10k samples",
+                 ("CPU StrokeSampler (10k samples)" as NSString).utf8String!, cpuDabs, cpuTotalMs / 5.0))
 }
 func runVerification() throws {
     var c = Check()
@@ -2435,6 +2732,10 @@ func runVerification() throws {
     }
     if CommandLine.arguments.contains("--layer-composite-profile") {
         profileLayerOpacity(gpu)
+        return
+    }
+    if CommandLine.arguments.contains("--airbrush-benchmark") {
+        benchmarkAirbrush(gpu)
         return
     }
     if CommandLine.arguments.contains("--gallery-save") {
@@ -2573,6 +2874,7 @@ func runVerification() throws {
     try testSketchBrushPresets(gpu, &c)
     c.count += try verifyBrushImportAndLibrary(gpu)
     try testBrushes(gpu, &c)
+    try testAirbrushModernization(gpu, &c)
     try testBrushParameters(gpu, &c)
     try testPaintTips(gpu, &c)
     try testBrushDirection(gpu, &c)

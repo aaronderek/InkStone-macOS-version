@@ -40,7 +40,7 @@ func makeBrushProof(_ studio: Studio) {
         }
         line(
             points, s, pressure: { Float(0.025 + 0.97 * pow(sin(Double.pi * $0), 0.78)) },
-            tilt: i == 4 ? V2(0.57, 0.16) : V2(0.1, 0.05), time: i == 1 ? 9.0 : 2)
+            tilt: i == 4 ? V2(0.57, 0.16) : V2(0.1, 0.05), time: 2)
     }
     e.add(.paint)
     e.doc.layers[e.doc.active]!.info.name = "颜料混色"

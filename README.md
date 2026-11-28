@@ -7,7 +7,7 @@
 **为 Apple 芯片 Mac 打造的原生 Metal 绘画应用**  
 38 波段光谱颜料混色 · 亚毫秒级 GPU 笔刷引擎 · macOS 原生 Liquid Glass 工作区
 
-[![Release](https://img.shields.io/badge/Release-v1.1.1-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.1.3-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
 [![Tech](https://img.shields.io/badge/Swift%205-Metal%20%2B%20AppKit-f05138?style=flat-square)](#从源码构建与验证)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
@@ -24,12 +24,12 @@
 
 ## 下载与安装
 
-前往 **[GitHub Releases](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)** 下载最新发行版（当前版本 **v1.1.1**）：
+前往 **[GitHub Releases](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)** 下载最新发行版（当前版本 **v1.1.3**）：
 
 | 安装包格式 | 适用场景 | 安装方式 |
 | --- | --- | --- |
-| **`InkStone-1.1.1-macOS-arm64.dmg`** | 推荐下载 | 双击挂载磁盘映像，将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
-| **`InkStone-1.1.1-macOS-arm64.zip`** | 压缩包直装 | 解压后将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
+| **`InkStone-1.1.3-macOS-arm64.dmg`** | 推荐下载 | 双击挂载磁盘映像，将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
+| **`InkStone-1.1.3-macOS-arm64.zip`** | 压缩包直装 | 解压后将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
 
 ### 系统要求
 
@@ -84,7 +84,7 @@
 
 | 分类 | 出厂笔刷 | 特点说明 |
 | --- | --- | --- |
-| **厚涂** | 19 号笔刷、硬边圆、扁平刷、实感鬃毛、喷枪 | 偏心钝三角尖可宽边铺面与尖角切边；鬃毛随笔压变化接触面积与毛束拖痕 |
+| **厚涂** | 19 号笔刷、硬边圆、扁平刷、实感鬃毛、喷枪 | 偏心钝三角尖可宽边铺面与尖角切边；鬃毛随笔压变化接触面积与毛束拖痕；喷枪采用距离补偿、钟形柔边衰减与 8-bit 抗断层抖动 |
 | **素描** | 2H 结构铅笔、石墨铅笔、6B 石墨侧锋 | 支持倾斜侧锋铺灰与轻重压精细明暗过渡 |
 | **质感** | 软炭条、干粉彩、干扫鬃毛 | 「炭笔颗粒」纸纹固定在画布上，每枚印记具备独立粉粒分布 |
 
