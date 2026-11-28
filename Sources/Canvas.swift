@@ -870,6 +870,7 @@ final class CanvasInput: NSView {
     private var gradientDrag: GradientDrag?
     private var transformStart = CGAffineTransform.identity, handle = -1
     var spaceHeld = false, optionHeld = false
+    var isImageDropTarget = false
     private var eraserDevices = Set<Int>()
     private var ignoreTabletUntilLift = false
     private var pointerMonitor: Any?
@@ -888,6 +889,7 @@ final class CanvasInput: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
+        registerForDraggedTypes([.fileURL])
         pointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.tabletProximity, .tabletPoint, .mouseMoved]) { [weak self] event in
             if event.type == .mouseMoved { self?.trackPointerTarget(event) }
             if event.type == .tabletProximity || (event.type == .mouseMoved && event.subtype == .tabletProximity) {
@@ -1673,6 +1675,18 @@ final class CanvasInput: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        if isImageDropTarget {
+            let inset = bounds.insetBy(dx: 10, dy: 10)
+            if inset.width > 16, inset.height > 16 {
+                let path = NSBezierPath(roundedRect: inset, xRadius: 16, yRadius: 16)
+                NSColor.controlAccentColor.withAlphaComponent(0.06).setFill()
+                path.fill()
+                NSColor.controlAccentColor.setStroke()
+                path.lineWidth = 2.5
+                path.setLineDash([8, 5], count: 2, phase: 0)
+                path.stroke()
+            }
+        }
         if let drag = gradientDrag {
             let start = stage.viewPoint(drag.start)
             let end = stage.viewPoint(drag.end)

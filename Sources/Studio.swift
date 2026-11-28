@@ -2172,6 +2172,8 @@ final class Studio: NSObject, NSWindowDelegate {
             .png,
             .jpeg,
             .tiff,
+            .bmp,
+            .webP,
             .heic,
         ]
         if p.runModal() == .OK, let u = p.url { open(u) }
