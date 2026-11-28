@@ -7,7 +7,7 @@
 **为 Apple 芯片 Mac 打造的原生 Metal 绘画应用**  
 38 波段光谱颜料混色 · 亚毫秒级 GPU 笔刷引擎 · macOS 原生 Liquid Glass 工作区
 
-[![Release](https://img.shields.io/badge/Release-v1.0.1-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
 [![Tech](https://img.shields.io/badge/Swift%205-Metal%20%2B%20AppKit-f05138?style=flat-square)](#从源码构建与验证)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
@@ -24,12 +24,12 @@
 
 ## 下载与安装
 
-前往 **[GitHub Releases](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)** 下载最新发行版（当前版本 **v1.0.1**）：
+前往 **[GitHub Releases](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)** 下载最新发行版（当前版本 **v1.1.0**）：
 
 | 安装包格式 | 适用场景 | 安装方式 |
 | --- | --- | --- |
-| **`InkStone-1.0.1-macOS-arm64.dmg`** | 推荐下载 | 双击挂载磁盘映像，将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
-| **`InkStone-1.0.1-macOS-arm64.zip`** | 压缩包直装 | 解压后将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
+| **`InkStone-1.1.0-macOS-arm64.dmg`** | 推荐下载 | 双击挂载磁盘映像，将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
+| **`InkStone-1.1.0-macOS-arm64.zip`** | 压缩包直装 | 解压后将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
 
 ### 系统要求
 
@@ -89,16 +89,21 @@
 | **质感** | 软炭条、干粉彩、干扫鬃毛 | 「炭笔颗粒」纸纹固定在画布上，每枚印记具备独立粉粒分布 |
 
 - **独立压感开关**：大小、流量、不透明度三个压感开关可自由组合；自定义笔刷可在笔刷库「存为新笔刷」、改名或重置。
+- **笔迹优化（独立分页）**：在检查器「笔迹优化」分页（支持独立悬浮）中分别开关与调节 **自适应平滑**（1–100%）与 **笔迹预测**（1–24 ms 实时预测预览，仅用于显示层，不污染实际落盘像素与撤销历史），新建与出厂预设默认双关。
+- **外部笔刷导入与嵌套目录管理**：支持多选导入 `.abr`、`.sut`、`.brush`、`.brushset` 外部笔刷；支持自定义嵌套文件夹管理、按目录路径与名称快速搜索，并针对大型笔刷库优化预览缓存。
 - **柳叶笔（`K`）**：沿轮廓快速铺色或削形，拖动时实时预览光谱混色与下层透出效果，按 `⇧K` 或使用 Wacom 橡皮端即可临时切换擦除。
 
-### 🧱 图层、蒙版与专业编辑
-- **完整图层体系**：图层组折叠/拖拽归组、剪切蒙版、透明像素锁定（`/`）、混合模式下拉悬停实时预览。
+### 🧱 图层、蒙版与参考图工作流
+- **完整图层体系**：图层组折叠/拖拽归组（优化图层组展开箭头与可见性按钮间距）、剪切蒙版、透明像素锁定（`/`）、混合模式下拉悬停实时预览。
+- **外部图片置入为图层**：支持通过菜单「文件 → 添加图片为图层…」或直接拖入画布将外部图片置入为独立图层，自动处理 EXIF 方向、等比缩放居中与单步撤销。
+- **Liquid Glass 独立参考图浮窗**：从左侧工具栏或「视图 → 参考图」打开独立参考图浮窗，配备原生 Liquid Glass 顶栏控件，支持窗口置顶切换、捏合缩放、拖拽平移与重启自动恢复快照。
 - **非破坏性图层蒙版**：支持从选区生成、黑/白初始化、点击蒙版缩略图直接绘画/拉渐变、`⌥` 单击单独预览灰阶、`⇧` 单击停用、`⌘` 单击载入选区、反相与应用/合并。
 - **精准选区与变换**：自由套索（`L`）、感知魔棒（`W`，拖动左右实时调节容差，支持连续选取 / 取样所有图层 / 平滑边缘 / 羽化与扩展）、自由变换（`⌘T`，移动 / 缩放 / 旋转 / `⌥` 斜切 / 水平垂直翻转 / 旋转 90°）。
 
-### 🌈 广色域、文件格式与作品库
+### 🌈 广色域、文件格式与作品保护
 - **广色域工作流**：支持 **sRGB**、**Display P3**、**Adobe RGB** 色彩配置文件与色轮 / RGB / HSL / LAB 多模式取色。
-- **无损工程与兼容导入导出**：原生 `.inkstone`（v2 稀疏分块无损格式，兼容读取 v1）保留全部图层、分组、蒙版与历史设置；支持分层 **PSD** 导入以及 PNG / JPEG / TIFF / HEIC 读写导出。
+- **无损工程与兼容导入导出**：原生 `.inkstone`（v2 稀疏分块无损格式，兼容读取 v1）保留全部图层、分组、蒙版与历史设置；支持分层 **PSD** 导入以及 PNG / JPEG / TIFF / HEIC / BMP / WebP 图片读写或导入。
+- **脏画稿自动恢复与 Metal 命令异常保护**：未保存修改定期写入隔离恢复快照，异常退出后重启可选择恢复为草稿而不覆盖原文件；Metal 命令缓冲区异常时自动回滚进行中的笔迹并保护现有工程。
 - **私密作品库**：支持作品堆叠管理、模板搜索与 **触控 ID + PBKDF2** 作品保险箱锁定。
 
 ---
@@ -160,7 +165,7 @@
 
 ## 从源码构建与验证
 
-**前置要求**：Apple Silicon Mac、macOS 13.0+、Swift 编译器（命令行工具或 Xcode；纯系统框架 `AppKit` / `Metal` / `MetalKit` / `CryptoKit`，零外部包管理依赖）。
+**前置要求**：Apple Silicon Mac、macOS 13.0+、Swift 编译器（命令行工具或 Xcode；纯系统框架 `AppKit` / `Metal` / `MetalKit` / `CryptoKit` / `SQLite3`，零外部包管理依赖）。
 
 ```sh
 # 1. 编译 Inkstone.app（输出到仓库根目录）
