@@ -347,13 +347,46 @@ struct BrushProfile: Equatable, Hashable, Codable {
     var flowPressureMin: Float
     var flowPressureCurve: Float
     var tiltEnabled: Bool
+    static let defaultSmoothingStrength: Float = 0.45
+    static let defaultPredictionMs: Int = 8
+    static let maxPredictionMs: Int = 24
+
     var smoothing: Float
     private var charcoalGrain: CharcoalGrain?
     // Older presets omitted this setting. Keep their constant stroke opacity.
     private var opacityUsesPressure: Bool?
+    // Older presets omitted this setting. Keep short-horizon prediction off by default.
+    private var predictionHorizonMs: Int?
     var pressureOpacityEnabled: Bool {
         get { opacityUsesPressure == true }
         set { opacityUsesPressure = newValue ? true : nil }
+    }
+    var smoothingEnabled: Bool {
+        get { smoothing > 0 }
+        set {
+            if newValue {
+                if smoothing <= 0 { smoothing = Self.defaultSmoothingStrength }
+            } else {
+                smoothing = 0
+            }
+        }
+    }
+    var predictionMs: Int {
+        get { clamp(predictionHorizonMs ?? 0, 0, Self.maxPredictionMs) }
+        set {
+            let clamped = clamp(newValue, 0, Self.maxPredictionMs)
+            predictionHorizonMs = clamped > 0 ? clamped : nil
+        }
+    }
+    var predictionEnabled: Bool {
+        get { predictionMs > 0 }
+        set {
+            if newValue {
+                if predictionMs == 0 { predictionMs = Self.defaultPredictionMs }
+            } else {
+                predictionMs = 0
+            }
+        }
     }
     var grain: CharcoalGrain {
         get { charcoalGrain ?? CharcoalGrain() }
@@ -493,14 +526,23 @@ struct StrokeSampler {
     private let profile: BrushProfile
     private var previous: Sample?
     private var initialSample: Sample?
-    private var smoothedPoint: CGPoint?
+    // Motion estimates are in document pixels/second, using event timestamps.
+    private var lastRaw: Sample?
+    private var velocity = V2.zero
+    private var lastVelocity = V2.zero
+    private var predictionVelocity = V2.zero
+    private var viewScale: Float = 1
     private var lastDabTime: Double?
     private var remaining: CGFloat = 0
     private(set) var lastAngle: Float = 0
-    init(_ settings: BrushSettings, _ tool: Tool) {
+    init(_ settings: BrushSettings, _ tool: Tool, viewScale: CGFloat = 1) {
         self.settings = settings
         self.tool = tool
         profile = settings.strokeProfile(for: tool)
+        self.viewScale = Float(clamp(viewScale, 0.0125, 32))
+    }
+    mutating func setViewScale(_ zoom: CGFloat) {
+        viewScale = Float(clamp(zoom, 0.0125, 32))
     }
     private func dab(_ s: Sample, angle: Float, elapsed: Double) -> Dab {
         let p = clamp(s.pressure, 0.001, 1)
@@ -560,7 +602,7 @@ struct StrokeSampler {
     mutating func input(_ s: Sample) -> [Dab] {
         guard let start = previous else {
             previous = s
-            smoothedPoint = s.point
+            lastRaw = s
             // A following tip can start as soon as there is tilt or a direction of travel.
             if tool == .brush && profile.followDirection && profile.tiltDirection(s.tilt, for: settings.brush) == nil {
                 initialSample = s
@@ -571,16 +613,71 @@ struct StrokeSampler {
         var end = s
         let dt = clamp(s.time - start.time, 0.0005, 0.25)
         end.pressure = start.pressure + (s.pressure - start.pressure) * Float(1 - exp(-dt / 0.006))
-        if tool == .brush && profile.smoothing > 0.001 {
-            let tau = 0.004 + Double(profile.smoothing) * 0.055
-            let alpha = CGFloat(1 - exp(-dt / tau))
-            let prev = smoothedPoint ?? start.point
-            let next = CGPoint(x: prev.x + (s.point.x - prev.x) * alpha, y: prev.y + (s.point.y - prev.y) * alpha)
-            smoothedPoint = next
-            end.point = next
-        } else {
-            smoothedPoint = end.point
+        if tool == .brush && (profile.smoothing > 0 || profile.predictionMs > 0) {
+            end.point = trackMotion(s, previous: start.point)
         }
+        return segment(start, end)
+    }
+    private mutating func trackMotion(_ s: Sample, previous: CGPoint) -> CGPoint {
+        let last = lastRaw ?? s
+        lastRaw = s
+        let dt = Float(s.time - last.time)
+        predictionVelocity = .zero
+        if dt <= 0 && last.point == s.point {
+            lastVelocity = .zero
+            return previous
+        }
+        guard dt >= 0.0001 && dt <= 0.1 else {
+            velocity = .zero
+            lastVelocity = .zero
+            return s.point
+        }
+        let v = V2(Float(s.point.x - last.point.x) / dt, Float(s.point.y - last.point.y) / dt)
+        if profile.predictionMs > 0 {
+            // Require two agreeing segments. Reduce lead at a bend or when slowing down.
+            let oldSpeed = hypot(lastVelocity.x, lastVelocity.y)
+            let speed = hypot(v.x, v.y)
+            if oldSpeed > 0 && speed * viewScale > 12 {
+                let cosine = (v.x * lastVelocity.x + v.y * lastVelocity.y) / (speed * oldSpeed)
+                let gain = clamp((cosine - 0.5) * 2, 0, 1) * min(oldSpeed / speed, 1)
+                predictionVelocity = v * gain
+            }
+            lastVelocity = v
+        }
+        let strength = clamp(profile.smoothing, 0, 1)
+        guard strength > 0 else { return s.point }
+
+        // Casiez et al., 1€ Filter (CHI 2012). Use a shared cutoff for both axes
+        // so rotating the canvas does not change the feel of the filter.
+        func alpha(_ cutoffHz: Float) -> Float {
+            let r = (2 * Float.pi) * cutoffHz * dt
+            return r / (1 + r)
+        }
+        let velocityAlpha = alpha(1)
+        velocity += (v - velocity) * velocityAlpha
+        let speed = hypot(velocity.x, velocity.y) * viewScale
+        let minCutoff = 1 / (0.012 + 0.54 * strength * strength)
+        let positionAlpha = CGFloat(alpha(minCutoff + 0.09 * speed))
+        return CGPoint(
+            x: previous.x + positionAlpha * (s.point.x - previous.x),
+            y: previous.y + positionAlpha * (s.point.y - previous.y))
+    }
+    func predictedDabs() -> [Dab] {
+        guard tool == .brush, profile.predictionMs > 0, let start = previous else { return [] }
+        let speed = hypot(predictionVelocity.x, predictionVelocity.y)
+        guard speed > 0 else { return [] }
+        // Cap work at one GPU batch (spacing >= 0.55 px), and the visible lead at 24 points.
+        let horizon = min(Float(profile.predictionMs) * 0.001, 24 / max(1, viewScale) / speed)
+        guard horizon > 0 else { return [] }
+        var end = start
+        end.point = CGPoint(
+            x: start.point.x + CGFloat(predictionVelocity.x * horizon),
+            y: start.point.y + CGFloat(predictionVelocity.y * horizon))
+        end.time += Double(horizon)
+        var preview = self
+        return preview.segment(start, end)
+    }
+    private mutating func segment(_ start: Sample, _ end: Sample) -> [Dab] {
         let distance = start.point.distance(end.point)
         previous = end
         guard distance > 0.0001 else { return [] }
@@ -619,15 +716,37 @@ struct StrokeSampler {
         return dabs
     }
     mutating func finish() -> [Dab] {
-        resolveStart(angle: 0)
+        predictionVelocity = .zero
+        // Release follows the measured tip, even when the low-pass filter was trailing it.
+        if tool == .brush && profile.smoothing > 0,
+           let start = previous, let raw = lastRaw,
+           start.point.distance(raw.point) > 0.0001
+        {
+            var end = start
+            end.point = raw.point
+            var dabs = segment(start, end)
+            let needsTip = dabs.last.map {
+                CGPoint(x: CGFloat($0.shape.x), y: CGFloat($0.shape.y)).distance(end.point) > 0.25
+            } ?? true
+            if needsTip {
+                dabs.append(dab(end, angle: lastAngle, elapsed: 0.00001))
+            }
+            return dabs
+        }
+        return resolveStart(angle: 0)
     }
     mutating func airHold(_ s: Sample, elapsed: Double) -> [Dab] {
+        predictionVelocity = .zero
+        var sample = s
+        if tool == .brush && profile.smoothing > 0, let prev = previous {
+            sample.point = prev.point
+        }
         var dabs = resolveStart(angle: 0)
-        let dt = min(0.06, elapsed)
-        let next = max(previous?.time ?? s.time, lastDabTime ?? s.time) + dt
+        let dt = clamp(elapsed, 0, 0.06)
+        let next = max(previous?.time ?? sample.time, lastDabTime ?? sample.time) + dt
         previous?.time = next
         lastDabTime = next
-        dabs.append(dab(s, angle: lastAngle, elapsed: dt))
+        dabs.append(dab(sample, angle: lastAngle, elapsed: dt))
         return dabs
     }
 }

@@ -76,6 +76,33 @@ final class Stroke {
             dabIndex &+= 1
         }
     }
+    func previewTexturePhases(for dabs: [Dab]) -> [Dab] {
+        guard tool == .brush, let grainSeed else { return dabs }
+        var preview = dabs
+        if profile.tipShape == .bristle {
+            var previous = previousBristleDab
+            var travel = bristleTravel
+            for index in preview.indices {
+                let shape = preview[index].shape
+                if let prev = previous {
+                    travel += hypot(shape.x - prev.x, shape.y - prev.y) / ((shape.z + prev.z) * 0.5)
+                }
+                previous = shape
+                preview[index].bristleTravel = travel
+                preview[index].grainPhase = grainSeed
+            }
+            return preview
+        }
+        var nextIndex = dabIndex
+        for index in preview.indices {
+            var phase = grainSeed ^ (nextIndex &* 0x9e3779b9)
+            phase = (phase ^ (phase >> 16)) &* 0x7feb352d
+            phase = (phase ^ (phase >> 15)) &* 0x846ca68b
+            preview[index].grainPhase = phase ^ (phase >> 16)
+            nextIndex &+= 1
+        }
+        return preview
+    }
 }
 struct LiftedPatch {
     let core: CGRect
@@ -167,6 +194,7 @@ final class Engine {
     private var smudgeFilterTextures: [MTLTexture] = []
     var transformPreview: [TileKey: MTLTexture] = [:]
     var stalePreview = Set<TileKey>()
+    var prediction = StrokePredictionState()
     init(_ gpu: GPU, width: Int = 3000, height: Int = 4000) {
         self.gpu = gpu
         doc = Painting.blank(width, height)
@@ -210,6 +238,7 @@ final class Engine {
         smudgeFilterTextures.removeAll()
         transformPreview.removeAll()
         lastCacheViewport = nil
+        prediction.release()
     }
     func replace(_ p: Painting, saved: Bool = true) {
         willow = nil
@@ -246,6 +275,7 @@ final class Engine {
     func restore(_ s: Snapshot) {
         willow = nil
         soloMask = false
+        prediction.clear()
         doc = s.doc
         mask = s.mask
         stroke = nil
@@ -307,13 +337,19 @@ final class Engine {
         return true
     }
     func endStroke() {
-        guard let s = stroke else { return }
+        let hadPrediction = prediction.isActive
+        prediction.clear()
+        guard let s = stroke else {
+            if hadPrediction { onCanvas?() }
+            return
+        }
         stroke = nil
         if !s.touched.isEmpty {
             doc.layers[s.id]!.contentID = UUID()
             record(s.before, (s.onMask ? "蒙版" : "") + s.tool.title, cost: s.touched.count * tileBytes)
             onState?()
         }
+        if hadPrediction { onCanvas?() }
     }
     func prepare(_ s: Stroke, _ key: TileKey, _ cb: MTLCommandBuffer) -> MTLTexture {
         if !s.touched.insert(key).inserted { return doc.layers[s.id]![s.onMask, key]! }

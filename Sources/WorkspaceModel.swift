@@ -2,12 +2,13 @@ import CoreGraphics
 import Foundation
 
 enum StudioPanel: String, Codable, CaseIterable {
-    case color, parameters, layers, library
+    case color, parameters, strokeOptimization, layers, library
 
     var title: String {
         switch self {
         case .color: return "颜色"
         case .parameters: return "笔刷设置"
+        case .strokeOptimization: return "笔迹优化"
         case .layers: return "图层"
         case .library: return "笔刷库"
         }
@@ -16,6 +17,7 @@ enum StudioPanel: String, Codable, CaseIterable {
         switch self {
         case .library: return CGSize(width: 342, height: 410)
         case .parameters: return CGSize(width: 320, height: 540)
+        case .strokeOptimization: return CGSize(width: 282, height: 248)
         case .color: return CGSize(width: 282, height: 414)
         case .layers: return CGSize(width: 282, height: 320)
         }

@@ -2514,6 +2514,11 @@ func runVerification() throws {
         try verifyWillowControls(gpu)
         return
     }
+    if CommandLine.arguments.contains("--stroke-optimization") {
+        try verifyStrokeOptimization(gpu)
+        try verifyStrokeOptimizationUI(gpu)
+        return
+    }
     let onlyGradient = CommandLine.arguments.contains("--gradient")
     let onlyFullscreen = CommandLine.arguments.contains("--fullscreen-chrome")
     let onlyTitlebar = CommandLine.arguments.contains("--titlebar")
@@ -2558,6 +2563,7 @@ func runVerification() throws {
     try verifyWillow(gpu)
     try verifyPlaceImageAsLayer(gpu)
     try verifyReferenceSnapshot()
+    try verifyStrokeOptimization(gpu)
     try testPaint(gpu, &c)
     try testBrushCatalog(&c)
     try testSketchBrushPresets(gpu, &c)
@@ -2588,6 +2594,7 @@ func runVerification() throws {
         try verifyLayerMaskControls(gpu)
         try verifyWillowControls(gpu)
         try verifyLayerAndReferenceControls(gpu)
+        try verifyStrokeOptimizationUI(gpu)
         try verifyWindow(gpu)
     }
 }

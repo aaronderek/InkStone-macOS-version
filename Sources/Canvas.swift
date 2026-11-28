@@ -741,7 +741,10 @@ final class CanvasStage: NSView, MTKViewDelegate {
                     if let tile = engine.transformedTile(floating.id, key, cb) { preview[key] = tile }
                 }
                 tiles = preview
-            } else { tiles = mask.tiles }
+            } else {
+                let predicted = engine.renderPredictionTiles(cb, in: viewport)
+                tiles = predicted.isEmpty ? mask.tiles : mask.tiles.merging(predicted) { _, preview in preview }
+            }
         } else {
             tiles = engine.displayTiles(cb, in: viewport)
             background = engine.ground!
@@ -859,6 +862,7 @@ final class CanvasInput: NSView {
 
     private var gesture = Gesture.idle, tracking: NSTrackingArea?, ticker: Timer?
     private var sampler: StrokeSampler?, pending: [Dab] = [], lastSample: Sample?, lastAir = 0.0
+    private var predictionNeedsSync = false
     private var oldCoalescing = true
     private var press = CGPoint.zero, panStart = CGPoint.zero, hover: CGPoint?, previousColor: InkColor?
     private var hoverTilt = V2.zero
@@ -1193,7 +1197,8 @@ final class CanvasInput: NSView {
         let settings = studio.strokeSettings(for: t)
         guard engine.beginStroke(settings, t) else { return }
         gesture = .paint
-        sampler = StrokeSampler(settings, t)
+        sampler = StrokeSampler(settings, t, viewScale: stage.zoom)
+        predictionNeedsSync = false
         oldCoalescing = NSEvent.isMouseCoalescingEnabled
         NSEvent.isMouseCoalescingEnabled = false
         add(e)
@@ -1311,6 +1316,7 @@ final class CanvasInput: NSView {
         let now = penSample(e)
         guard now != lastSample else { return }
         pending.append(contentsOf: sampler?.input(now) ?? [])
+        predictionNeedsSync = true
         lastSample = now
         hoverTilt = now.tilt
         syncLiveTip()
@@ -1321,15 +1327,28 @@ final class CanvasInput: NSView {
         let now = ProcessInfo.processInfo.systemUptime
         if sampler?.tool == .brush, sampler?.settings.brush == .air, let sample = lastSample, now - lastAir >= 1.0 / 55.0 {
             pending.append(contentsOf: sampler!.airHold(sample, elapsed: now - lastAir))
+            predictionNeedsSync = true
             lastAir = now
         }
-        flush()
+        flush(now: now)
+        engine.expirePredictionIfNeeded(now: now)
     }
 
-    private func flush() {
+    private func flush(now: TimeInterval = ProcessInfo.processInfo.systemUptime, syncPrediction: Bool = true) {
         if !pending.isEmpty {
             engine.paint(pending)
             pending.removeAll(keepingCapacity: true)
+        }
+        if syncPrediction && predictionNeedsSync {
+            predictionNeedsSync = false
+            let predicted = sampler?.predictedDabs() ?? []
+            if !predicted.isEmpty, let sampler {
+                let ms = sampler.settings.strokeProfile(for: sampler.tool).predictionMs
+                let ttl = max(0.035, Double(ms) * 0.0015 + 0.016)
+                engine.setPrediction(predicted, expiresIn: ttl, now: now)
+            } else {
+                engine.clearPrediction()
+            }
         }
     }
 
@@ -1338,8 +1357,10 @@ final class CanvasInput: NSView {
         guard gesture == .paint else { return }
         ticker?.invalidate()
         ticker = nil
+        predictionNeedsSync = false
+        engine.clearPrediction()
         pending.append(contentsOf: sampler?.finish() ?? [])
-        flush()
+        flush(syncPrediction: false)
         engine.endStroke()
         sampler = nil
         lastSample = nil
