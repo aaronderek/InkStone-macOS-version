@@ -126,9 +126,10 @@ float tip(Dab d,float2 p,uint brush,float fallbackHardness,float grainIntensity,
         return f*(1.f-smoothstep(-pixel-(1.f-h)*.40f,pixel,distance));
     }
     if(h>=0.99f) return edge*f;
-    float gauss=max(0.f,(exp(-4.3f*n*n)-.01357f)/.98643f)*edge;
+    float t=max(0.f,1.f-n*n);
+    float bell=t*t*(.7f+.3f*t)*edge;
     float softEdge=1-smoothstep(h*max(0.f,1-.72f/r),1+.48f/r,n);
-    return mix(gauss,softEdge,h)*f;
+    return mix(bell,softEdge,h)*f;
 }
 kernel void fillTex(texture2d<float,access::write> out [[texture(0)]],constant float4 &color [[buffer(0)]],uint2 p [[thread_position_in_grid]]) {
     if(p.x<out.get_width()&&p.y<out.get_height()) out.write(color,p);
@@ -152,6 +153,23 @@ kernel void paintWillow(texture2d<float,access::write> dst [[texture(0)]],
                         uint2 p [[thread_position_in_grid]]) {
     if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
     dst.write(applyPaint(original.read(p), ink.rgb, mask.read(p).r * ink.a, flags), p);
+}
+inline float4 ditherPaint(float4 result, uint2 doc, bool locked) {
+    uint bits = hash2(doc);
+    float alpha = result.a;
+    float3 rgb = result.rgb;
+    if (!locked && alpha > 0.f && alpha < 1.f) {
+        float offset = ((float(bits & 4095u) + .5f) / 4096.f - .5f) / 255.f;
+        float ditheredA = floor(saturate(alpha + offset) * 255.f + .5f) / 255.f;
+        rgb = rgb * (ditheredA / alpha);
+        alpha = ditheredA;
+    }
+    if (alpha > 0.f) {
+        float colorOffset = ((float((bits >> 12) & 4095u) + .5f) / 4096.f - .5f) / 255.f;
+        float3 interior = select(float3(0.f), float3(colorOffset), rgb > 1e-5f && rgb < alpha - 1e-5f);
+        rgb = clamp(rgb + interior, 0.f, alpha);
+    }
+    return float4(rgb, alpha);
 }
 kernel void paint(texture2d<float,access::read_write> dst [[texture(0)]], texture2d<float,access::read> original [[texture(1)]],
                   texture2d<float,access::read_write> coverage [[texture(2)]],texture2d<float,access::read> selection [[texture(3)]],
@@ -178,7 +196,9 @@ kernel void paint(texture2d<float,access::read_write> dst [[texture(0)]], textur
     }
     coverage.write(float4(accumulated),p);
     float a=saturate(accumulated*s.controls.x*mask);
-    dst.write(applyPaint(original.read(p), s.color.rgb, a, s.flags.w), p);
+    float4 painted=applyPaint(original.read(p), s.color.rgb, a, s.flags.w);
+    if(s.controls.z<0.99f && a>0.f && (s.flags.w&3u)!=3u) painted=ditherPaint(painted, doc, (s.flags.w&1u)!=0);
+    dst.write(painted, p);
 }
 inline float4 smudgeSample(texture2d<float,access::sample> snapshot,float2 pos,float2 extent) {
     constexpr sampler sam(coord::pixel,address::clamp_to_edge,filter::linear);

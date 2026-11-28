@@ -919,7 +919,7 @@ final class CanvasInput: NSView {
     var engine: Engine { stage.engine }
 
     private var gesture = Gesture.idle, tracking: NSTrackingArea?, ticker: Timer?
-    private var sampler: StrokeSampler?, pending: [Dab] = [], lastSample: Sample?, lastAir = 0.0
+    private var sampler: StrokeSampler?, pending: [Dab] = [], lastSample: Sample?, lastAir = 0.0, lastMoveTime = 0.0, airHolding = false
     private var predictionNeedsSync = false
     private var oldCoalescing = true
     private var press = CGPoint.zero, panStart = CGPoint.zero, hover: CGPoint?, previousColor: InkColor?
@@ -1277,7 +1277,10 @@ final class CanvasInput: NSView {
         add(e)
         updatePointer()
         flush()
-        lastAir = ProcessInfo.processInfo.systemUptime
+        let now = ProcessInfo.processInfo.systemUptime
+        lastAir = now
+        lastMoveTime = now
+        airHolding = false
         let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in self?.tick() }
         ticker = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -1388,20 +1391,35 @@ final class CanvasInput: NSView {
         if isTabletPoint(e) && e.pressure <= 0 { return }
         let now = penSample(e)
         guard now != lastSample else { return }
+        let moved = lastSample.map { now.point.distance($0.point) > 0.5 } ?? true
         pending.append(contentsOf: sampler?.input(now) ?? [])
         predictionNeedsSync = true
         lastSample = now
         hoverTilt = now.tilt
         syncLiveTip()
-        lastAir = ProcessInfo.processInfo.systemUptime
+        if moved {
+            let uptime = ProcessInfo.processInfo.systemUptime
+            lastMoveTime = uptime
+            lastAir = uptime
+            airHolding = false
+        }
     }
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
-        if sampler?.tool == .brush, sampler?.settings.brush == .air, let sample = lastSample, now - lastAir >= 1.0 / 55.0 {
-            pending.append(contentsOf: sampler!.airHold(sample, elapsed: now - lastAir))
-            predictionNeedsSync = true
-            lastAir = now
+        if sampler?.tool == .brush, sampler?.settings.brush == .air, let sample = lastSample {
+            if !airHolding {
+                if now - lastMoveTime >= 0.10 {
+                    airHolding = true
+                    lastAir = now
+                    pending.append(contentsOf: sampler!.airHold(sample, elapsed: 1.0 / 55.0))
+                    predictionNeedsSync = true
+                }
+            } else if now - lastAir >= 1.0 / 55.0 {
+                pending.append(contentsOf: sampler!.airHold(sample, elapsed: now - lastAir))
+                predictionNeedsSync = true
+                lastAir = now
+            }
         }
         flush(now: now)
         engine.expirePredictionIfNeeded(now: now)
@@ -1437,6 +1455,7 @@ final class CanvasInput: NSView {
         engine.endStroke()
         sampler = nil
         lastSample = nil
+        airHolding = false
         NSEvent.isMouseCoalescingEnabled = oldCoalescing
         gesture = .idle
         clearLiveTip()

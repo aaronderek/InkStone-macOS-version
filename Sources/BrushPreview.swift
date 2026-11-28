@@ -61,7 +61,7 @@ extension Engine {
         let w = Double(width)
         let h = Double(height)
         let tiltVal: V2 = set.profile.tiltEnabled && set.profile.tipShape != .bristle ? V2(0.45, 0.25) : .zero
-        let duration = set.brush == .air ? 3.7 : 0.6
+        let duration = 0.6
         for i in 0...90 {
             let t = Double(i) / 90
             let amp = sin(t * Double.pi)

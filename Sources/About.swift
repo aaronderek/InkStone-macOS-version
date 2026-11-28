@@ -14,7 +14,7 @@ struct OpenSourceLibrary {
 /// Application version, copyright credit, and third-party license metadata.
 enum AppCredits {
     static let appName = "砚绘 InkStone"
-    static let fallbackVersion = "1.1.1"
+    static let fallbackVersion = "1.1.3"
     static let fallbackCopyright = "© TigerMaxxin 2026"
 
     private static let spectralFallbackLicense = """
