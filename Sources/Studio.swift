@@ -123,6 +123,7 @@ final class Workspace: Plane {
     private var items: [OptionItem] = []
     var optionItems: [NSView] { items.map(\.view) }
     var toolButtons = [Tool: ActionButton]()
+    let referenceButton: ActionButton
     let pair: ColorPair
     var dividers = [Plane]()
     weak var brushPresetButton: NSButton?
@@ -138,6 +139,9 @@ final class Workspace: Plane {
     init(_ s: Studio) {
         self.s = s
         pair = ColorPair(s)
+        referenceButton = ActionButton("photo", tip: "参考图", style: .tool, activeGlyph: "photo.fill") { [weak s] in
+            s?.showReferenceWindow()
+        }
         super.init(Theme.matte)
 
         options.cornerRadiusOverride = 20
@@ -178,6 +182,7 @@ final class Workspace: Plane {
             toolButtons[t] = b
             rail.addSubview(b)
         }
+        rail.addSubview(referenceButton)
         for _ in 0..<3 {
             let v = Plane(Theme.line)
             rail.addSubview(v)
@@ -270,12 +275,16 @@ final class Workspace: Plane {
         let railTopLimit: CGFloat = 56
         let railBottomLimit = bottomY - 12
         let availH = max(200, railBottomLimit - railTopLimit)
+        let railCount = Tool.railTools.count + 1
         let btnH: CGFloat
         let divGap: CGFloat
-        if availH < 412 {
+        if availH < 476 {
+            btnH = 26
+            divGap = 5
+        } else if availH < 524 {
             btnH = 28
             divGap = 6
-        } else if availH < 460 {
+        } else if availH < 562 {
             btnH = 30
             divGap = 7
         } else {
@@ -287,7 +296,7 @@ final class Workspace: Plane {
         let bottomPad: CGFloat = 5
         let colorGap: CGFloat = 10
         let colorSize: CGFloat = 44
-        let railH = topPad + CGFloat(Tool.railTools.count) * btnStep - 2 + 3 * divGap + bottomPad
+        let railH = topPad + CGFloat(railCount) * btnStep - 2 + 3 * divGap + bottomPad
         let totalLeftH = railH + colorGap + colorSize
         let railY = round(railTopLimit + max(0, (availH - totalLeftH) * 0.5))
         rail.frame = CGRect(x: 12, y: railY, width: railW, height: railH)
@@ -304,6 +313,7 @@ final class Workspace: Plane {
             if t == .bucket { toolButtons[.gradient]?.frame = toolButtons[t]!.frame }
             y += btnStep
         }
+        referenceButton.frame = CGRect(x: 5, y: y, width: 34, height: btnH)
         colorPill.frame = CGRect(x: 12, y: rail.frame.maxY + colorGap, width: colorSize, height: colorSize)
         pair.frame = CGRect(x: 0, y: 0, width: colorSize, height: colorSize)
         s.stage.input.updatePointer()
@@ -1105,6 +1115,17 @@ final class Studio: NSObject, NSWindowDelegate {
     private var splitResizeObserver: NSObjectProtocol?
     lazy var documentToolbar = DocumentToolbar(self)
     lazy var colorPopover = ColorStudioPopover(self)
+    private var _referenceWindow: ReferenceImageWindowController?
+    var referenceWindow: ReferenceImageWindowController {
+        if let existing = _referenceWindow { return existing }
+        let controller = ReferenceImageWindowController()
+        controller.onVisibilityChange = { [weak self] visible in
+            self?.root.referenceButton.chosen = visible
+        }
+        _referenceWindow = controller
+        return controller
+    }
+    var isReferenceWindowVisible: Bool { _referenceWindow?.isVisible == true }
     var window: NSWindow!
     var inspectorShown: Bool { inspectorVisibilityChange?.shown ?? splitController.inspectorShown }
 
@@ -1471,6 +1492,11 @@ final class Studio: NSObject, NSWindowDelegate {
         if tool != .gradient { use(.gradient) }
         inspector.selectTab(1)
         setInspectorShown(true)
+    }
+
+    func showReferenceWindow() {
+        referenceWindow.show(relativeTo: window)
+        root.referenceButton.chosen = referenceWindow.isVisible
     }
 
     func applyGradientMap() {
