@@ -74,6 +74,23 @@ struct BrushPreset: Identifiable, Equatable, Codable {
         }
         return segments.isEmpty ? nil : segments.joined(separator: "/")
     }
+
+    static func ancestorFolders(of path: String?) -> [String] {
+        guard let cleaned = cleanedFolderPath(path) else { return [] }
+        var result: [String] = []
+        var current = ""
+        for part in cleaned.split(separator: "/") {
+            current = current.isEmpty ? String(part) : "\(current)/\(part)"
+            result.append(current)
+        }
+        return result
+    }
+
+    static func parentFolder(of path: String) -> String? {
+        guard let slash = path.lastIndex(of: "/") else { return nil }
+        let prefix = String(path[..<slash])
+        return prefix.isEmpty ? nil : prefix
+    }
 }
 
 enum BrushCatalog {
@@ -250,10 +267,30 @@ struct BrushPresetStore {
 
     var presets: [BrushPreset] { (try? loadPresets()) ?? [] }
 
+    var customFolders: [String] { (try? loadCustomFolders()) ?? [] }
+
     func loadPresets() throws -> [BrushPreset] {
         Self.writeLock.lock()
         defer { Self.writeLock.unlock() }
         return try readArchiveUnlocked().presets
+    }
+
+    func loadCustomFolders() throws -> [String] {
+        Self.writeLock.lock()
+        defer { Self.writeLock.unlock() }
+        let archive = try readArchiveUnlocked()
+        var set = Set<String>()
+        for folder in archive.folders {
+            for ancestor in BrushPreset.ancestorFolders(of: folder) {
+                set.insert(ancestor)
+            }
+        }
+        for preset in archive.presets {
+            for ancestor in BrushPreset.ancestorFolders(of: preset.folderPath) {
+                set.insert(ancestor)
+            }
+        }
+        return set.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     func storeHealthError() -> Error? {
@@ -322,6 +359,112 @@ struct BrushPresetStore {
                 throw BrushPresetStoreError.missingCustomPreset
             }
             archive.presets.remove(at: index)
+        }
+    }
+
+    @discardableResult
+    func move(id: String, toFolder folderPath: String?) throws -> BrushPreset {
+        let normalized = try folderPath.flatMap { try BrushPreset.normalizeFolderPath($0) }
+        return try changeArchive { archive in
+            guard let index = archive.presets.firstIndex(where: { $0.id == id }) else {
+                throw BrushPresetStoreError.missingCustomPreset
+            }
+            archive.presets[index].folderPath = normalized
+            return archive.presets[index]
+        }
+    }
+
+    @discardableResult
+    func createFolder(_ folderPath: String) throws -> String {
+        guard let normalized = try BrushPreset.normalizeFolderPath(folderPath) else {
+            throw BrushPresetStoreError.invalidFolderPath
+        }
+        return try changeArchive { archive in
+            var folders = Set(archive.folders.compactMap { BrushPreset.cleanedFolderPath($0) })
+            for ancestor in BrushPreset.ancestorFolders(of: normalized) {
+                folders.insert(ancestor)
+            }
+            archive.folders = folders.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            return normalized
+        }
+    }
+
+    @discardableResult
+    func renameFolder(_ oldFolderPath: String, to newFolderPath: String) throws -> String {
+        guard let oldPath = try BrushPreset.normalizeFolderPath(oldFolderPath),
+              let newPath = try BrushPreset.normalizeFolderPath(newFolderPath) else {
+            throw BrushPresetStoreError.invalidFolderPath
+        }
+        if oldPath == newPath { return newPath }
+        if newPath.hasPrefix(oldPath + "/") {
+            throw BrushPresetStoreError.invalidFolderPath
+        }
+        let oldPrefix = oldPath + "/"
+        func rewrite(_ path: String) -> String? {
+            if path == oldPath { return newPath }
+            if path.hasPrefix(oldPrefix) { return newPath + "/" + path.dropFirst(oldPrefix.count) }
+            return nil
+        }
+        return try changeArchive { archive in
+            let hasInFolders = archive.folders.contains {
+                guard let clean = BrushPreset.cleanedFolderPath($0) else { return false }
+                return clean == oldPath || clean.hasPrefix(oldPrefix)
+            }
+            let hasInPresets = archive.presets.contains {
+                guard let clean = BrushPreset.cleanedFolderPath($0.folderPath) else { return false }
+                return clean == oldPath || clean.hasPrefix(oldPrefix)
+            }
+            guard hasInFolders || hasInPresets else {
+                throw BrushPresetStoreError.missingFolder
+            }
+
+            for i in archive.presets.indices {
+                if let current = BrushPreset.cleanedFolderPath(archive.presets[i].folderPath),
+                   let updated = rewrite(current) {
+                    archive.presets[i].folderPath = updated
+                }
+            }
+            var updatedFolders = Set<String>()
+            for raw in archive.folders {
+                guard let clean = BrushPreset.cleanedFolderPath(raw) else { continue }
+                let target = rewrite(clean) ?? clean
+                for ancestor in BrushPreset.ancestorFolders(of: target) {
+                    updatedFolders.insert(ancestor)
+                }
+            }
+            if hasInFolders {
+                for ancestor in BrushPreset.ancestorFolders(of: newPath) {
+                    updatedFolders.insert(ancestor)
+                }
+            }
+            archive.folders = updatedFolders.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            return newPath
+        }
+    }
+
+    func deleteFolder(_ folderPath: String, removePresets: Bool = false) throws {
+        guard let target = try BrushPreset.normalizeFolderPath(folderPath) else {
+            throw BrushPresetStoreError.invalidFolderPath
+        }
+        let prefix = target + "/"
+        let parent = BrushPreset.parentFolder(of: target)
+        try changeArchive { archive in
+            let matchesFolder: (String?) -> Bool = { raw in
+                guard let clean = BrushPreset.cleanedFolderPath(raw) else { return false }
+                return clean == target || clean.hasPrefix(prefix)
+            }
+            let exists = archive.folders.contains { matchesFolder($0) }
+                || archive.presets.contains { matchesFolder($0.folderPath) }
+            guard exists else { throw BrushPresetStoreError.missingFolder }
+
+            archive.folders.removeAll { matchesFolder($0) }
+            if removePresets {
+                archive.presets.removeAll { matchesFolder($0.folderPath) }
+            } else {
+                for i in archive.presets.indices where matchesFolder(archive.presets[i].folderPath) {
+                    archive.presets[i].folderPath = parent
+                }
+            }
         }
     }
 

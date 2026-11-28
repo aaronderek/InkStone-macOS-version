@@ -328,11 +328,11 @@ enum BrushTipShape: Int, Codable, CaseIterable {
     }
     #endif
 }
-struct CharcoalGrain: Equatable, Codable {
+struct CharcoalGrain: Equatable, Hashable, Codable {
     var intensity: Float = 0.94
     var size: Float = 1
 }
-struct BrushProfile: Equatable, Codable {
+struct BrushProfile: Equatable, Hashable, Codable {
     var tipShape: BrushTipShape
     var hardness: Float
     var roundness: Float

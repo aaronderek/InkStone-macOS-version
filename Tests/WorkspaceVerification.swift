@@ -114,25 +114,26 @@ func verifyPanelWorkspace(_ gpu: GPU) throws {
     click(studio.window, at: resultPoint)
     settle(0.28)
     guard studio.selectedPreset.id == soft.id, !searchControl.isExpanded, library.search.isHidden,
-          library.search.stringValue.isEmpty, library.row(forPresetID: soft.id) == nil,
-          library.table.numberOfRows == unfilteredCount, library.isFolderExpanded(.painting),
-          !library.isFolderExpanded(.sketching)
+          library.search.stringValue.isEmpty, let revealedRow = library.row(forPresetID: soft.id),
+          library.table.selectedRow == revealedRow,
+          library.isFolderExpanded(.painting), library.isFolderExpanded(.sketching)
     else {
-        throw InkError("首次点击搜索笔刷未完成选择和恢复：selected=\(studio.selectedPreset.title) expanded=\(searchControl.isExpanded) fieldHidden=\(library.search.isHidden) query=\(library.search.stringValue) rows=\(library.table.numberOfRows)/\(unfilteredCount) selectedRow=\(library.table.selectedRow) target=\(resultPoint)")
+        throw InkError("首次点击搜索笔刷未完成选择、展开祖先和定位：selected=\(studio.selectedPreset.title) expanded=\(searchControl.isExpanded) fieldHidden=\(library.search.isHidden) query=\(library.search.stringValue) rows=\(library.table.numberOfRows)/\(unfilteredCount) selectedRow=\(library.table.selectedRow) target=\(resultPoint)")
     }
 
     let folderRow = (0..<library.table.numberOfRows).first { row in
         let cell = library.table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView
-        return cell?.textField?.stringValue == BrushPresetGroup.sketching.title
+        return cell?.textField?.stringValue == BrushPresetGroup.texture.title
     }
-    guard let folderRow else { throw InkError("缺少素描文件夹") }
+    guard let folderRow else { throw InkError("缺少质感文件夹") }
     library.table.scrollRowToVisible(folderRow)
     settle(0.06)
     let at = library.table.convert(CGPoint(x: 82, y: library.table.rect(ofRow: folderRow).midY), to: nil)
     click(studio.window, at: at)
     settle(0.08)
-    guard library.isFolderExpanded(.painting), library.row(forPresetID: soft.id) != nil, studio.selectedPreset.id == soft.id
-    else { throw InkError("多个文件夹未同时展开，或重新展开时改变了当前笔刷") }
+    guard library.isFolderExpanded(.painting), library.isFolderExpanded(.sketching), library.isFolderExpanded(.texture),
+          library.row(forPresetID: soft.id) != nil, studio.selectedPreset.id == soft.id
+    else { throw InkError("多个文件夹未同时展开，或展开其他文件夹时改变了当前笔刷") }
     studio.settings.size = 37
     studio.settings.profile.flow = 0.37
     studio.settings.opacity = 0.62

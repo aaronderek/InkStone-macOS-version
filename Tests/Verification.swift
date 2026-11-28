@@ -2466,6 +2466,7 @@ func runVerification() throws {
     if CommandLine.arguments.contains("--brush-catalog") {
         try testBrushCatalog(&c)
         try testSketchBrushPresets(gpu, &c)
+        c.count += try verifyBrushImportAndLibrary(gpu)
         print("PASS:", c.count, "brush catalog checks")
         return
     }
@@ -2552,6 +2553,7 @@ func runVerification() throws {
     try testPaint(gpu, &c)
     try testBrushCatalog(&c)
     try testSketchBrushPresets(gpu, &c)
+    c.count += try verifyBrushImportAndLibrary(gpu)
     try testBrushes(gpu, &c)
     try testBrushParameters(gpu, &c)
     try testPaintTips(gpu, &c)

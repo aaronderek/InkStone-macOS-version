@@ -38,6 +38,7 @@ struct WorkspaceState: Codable {
     // Older workspaces stored a single selected category.
     var brushGroup = BrushCatalog.defaultPreset.group
     var expandedBrushGroups: Set<BrushPresetGroup>?
+    var expandedBrushFolders: Set<String>?
     var paletteExpanded = false
     var palette = 0
     var colorMode = 0
