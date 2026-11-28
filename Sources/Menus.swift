@@ -223,6 +223,10 @@ extension Studio {
         tools.addItem(.separator())
 
         item(tools, "打开笔刷库", "b", [.command, .shift]) { self.showBrushLibrary() }
+        item(tools, "导入外部笔刷…") {
+            self.showBrushLibrary()
+            self.inspector.library.importExternalBrushes()
+        }
         item(tools, "显示笔刷参数", "b", [.command, .option]) { self.showBrushParameters() }
         let pSizeItem = item(tools, "切换笔压控制大小") {
             if self.tool != .brush { self.use(.brush) }

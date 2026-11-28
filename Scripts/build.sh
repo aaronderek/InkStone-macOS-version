@@ -31,7 +31,7 @@ if [[ -n "$test_dir" ]]; then
 fi
 cp Resources/*.metal Resources/Spectral-LICENSE.txt Resources/Assets.car Resources/Inkstone.icns "$app/Resources/"
 binary="$app/MacOS/$executable"
-swiftc "${flags[@]}" -module-cache-path "${TMPDIR:-/tmp}/inkstone-swift-cache" "${sources[@]}" -o "$binary"
+swiftc "${flags[@]}" -lsqlite3 -module-cache-path "${TMPDIR:-/tmp}/inkstone-swift-cache" "${sources[@]}" -o "$binary"
 codesign --force --sign - "$bundle"
 if [[ -z "$test_dir" ]]; then
     # Launch Services uses the application bundle's modification date when refreshing registration.
