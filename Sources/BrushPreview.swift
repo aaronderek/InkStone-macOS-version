@@ -7,7 +7,7 @@ import CoreGraphics
 import Foundation
 import Metal
 
-struct BrushPreviewKey: Equatable {
+struct BrushPreviewKey: Equatable, Hashable {
     let brush: Brush
     let profile: BrushProfile
     let size: CGFloat

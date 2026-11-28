@@ -1,10 +1,12 @@
 import AppKit
 import UniformTypeIdentifiers
 
-private final class PresetCell: NSTableCellView {
+final class BrushPresetCellView: NSTableCellView {
     let nameLabel = Theme.label("", 12, .medium)
     let sample = NSImageView()
     let mark = NSImageView()
+    var representedPresetID: String?
+    var representedPreviewKey: BrushPreviewKey?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -15,13 +17,25 @@ private final class PresetCell: NSTableCellView {
         mark.contentTintColor = .controlAccentColor
         textField = nameLabel
     }
+
     required init?(coder: NSCoder) { fatalError() }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        representedPresetID = nil
+        representedPreviewKey = nil
+        nameLabel.stringValue = ""
+        sample.image = nil
+        mark.isHidden = true
+        toolTip = nil
+    }
+
     override func layout() {
         super.layout()
         let sampleWidth = min(136, bounds.width * 0.47)
-        nameLabel.frame = CGRect(x: 5, y: 0, width: max(30, bounds.width - sampleWidth - 26), height: bounds.height)
+        nameLabel.frame = CGRect(x: 6, y: 0, width: max(30, bounds.width - sampleWidth - 28), height: bounds.height)
         nameLabel.sizeToFit()
-        nameLabel.frame.size.width = max(30, bounds.width - sampleWidth - 26)
+        nameLabel.frame.size.width = max(30, bounds.width - sampleWidth - 28)
         nameLabel.frame.origin.y = floor((bounds.height - nameLabel.frame.height) / 2)
         sample.frame = CGRect(x: bounds.width - sampleWidth - 18, y: 2, width: sampleWidth, height: bounds.height - 4)
         mark.frame = CGRect(x: bounds.width - 16, y: bounds.midY - 7, width: 14, height: 14)
@@ -35,7 +49,7 @@ private final class BrushFolderCell: NSTableCellView {
 
     override var isFlipped: Bool { true }
 
-    override init(frame frameRect: CGRect) {
+    override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         icon.image = symbol("folder", 13, weight: .medium)
         icon.contentTintColor = .secondaryLabelColor
@@ -46,19 +60,31 @@ private final class BrushFolderCell: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        nameLabel.stringValue = ""
+        separator.isHidden = true
+        icon.image = symbol("folder", 13, weight: .medium)
+        toolTip = nil
+    }
+
     override func layout() {
         super.layout()
         separator.frame = CGRect(x: 0, y: 0, width: max(0, bounds.width - 3), height: 1)
-        icon.frame = CGRect(x: 3, y: bounds.midY - 8, width: 16, height: 16)
+        // Leave generous breathing room between the outline disclosure chevron and folder icon.
+        icon.frame = CGRect(x: 8, y: bounds.midY - 8, width: 16, height: 16)
         let height = nameLabel.intrinsicContentSize.height
-        nameLabel.frame = CGRect(x: 26, y: floor((bounds.height - height) / 2),
-                                 width: max(0, bounds.width - 30), height: height)
+        nameLabel.frame = CGRect(x: 30, y: floor((bounds.height - height) / 2),
+                                 width: max(0, bounds.width - 34), height: height)
     }
 }
 
 private final class BrushLibraryItem: NSObject {
     enum Content {
-        case folder(BrushPresetGroup), preset(BrushPreset), empty
+        case group(BrushPresetGroup)
+        case customFolder(path: String, title: String)
+        case preset(BrushPreset)
+        case empty(String)
     }
 
     let content: Content
@@ -67,13 +93,30 @@ private final class BrushLibraryItem: NSObject {
     init(_ content: Content) { self.content = content }
 
     var group: BrushPresetGroup? {
-        if case let .folder(group) = content { return group }
+        if case let .group(group) = content { return group }
+        return nil
+    }
+
+    var customFolderPath: String? {
+        if case let .customFolder(path, _) = content { return path }
+        return nil
+    }
+
+    var customFolderTitle: String? {
+        if case let .customFolder(_, title) = content { return title }
         return nil
     }
 
     var preset: BrushPreset? {
         if case let .preset(preset) = content { return preset }
         return nil
+    }
+
+    var isFolder: Bool {
+        switch content {
+        case .group, .customFolder: return true
+        case .preset, .empty: return false
+        }
     }
 }
 
@@ -86,9 +129,11 @@ private final class BrushPresetOutlineView: NSOutlineView {
     }
 }
 
-final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate {
+final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate, NSMenuDelegate {
+    private static let maxPreviewCacheEntries = 512
+
     unowned let studio: Studio
-    private let searchControl = InlineSearchControl(label: "搜索笔刷", placeholder: "搜索所有笔刷", expandedWidth: 158)
+    private let searchControl = InlineSearchControl(label: "搜索笔刷", placeholder: "搜索笔刷或文件夹路径", expandedWidth: 164)
     var search: NSSearchField { searchControl.field }
     let table: NSOutlineView
     private let scroll = NSScrollView()
@@ -99,9 +144,11 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     private let queue = DispatchQueue(label: "com.inkstone.library-previews", qos: .userInitiated)
     private let importQueue = DispatchQueue(label: "com.inkstone.brush-import", qos: .userInitiated)
     private var isImporting = false
-    private var previews: [String: (BrushPreviewKey, NSImage?)] = [:]
-    private var inFlight: [String: BrushPreviewKey] = [:]
-    private let folders = BrushPresetGroup.allCases.map { BrushLibraryItem(.folder($0)) }
+    private var previewsByKey: [BrushPreviewKey: NSImage] = [:]
+    private var previewLRU: [BrushPreviewKey] = []
+    private var inFlightKeys: Set<BrushPreviewKey> = []
+    private let groupItems = BrushPresetGroup.allCases.map { BrushLibraryItem(.group($0)) }
+    private var customFolderItems: [String: BrushLibraryItem] = [:]
     private var rootItems: [BrushLibraryItem] = []
     private var presetItems: [String: BrushLibraryItem] = [:]
     private var updating = false
@@ -110,9 +157,15 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     private let listTop: CGFloat = 4
     private let footerHeight: CGFloat = 38
     private let folderHeight: CGFloat = 30
+
     private var presets: [BrushPreset] { BrushCatalog.factory + studio.presetStore.presets }
-    private var expandedFolders: Set<BrushPresetGroup> {
+
+    private var expandedGroups: Set<BrushPresetGroup> {
         studio.workspaceState.expandedBrushGroups ?? [studio.workspaceState.brushGroup]
+    }
+
+    private var expandedCustomFolders: Set<String> {
+        studio.workspaceState.expandedBrushFolders ?? []
     }
 
     var preferredFloatingHeight: CGFloat {
@@ -143,7 +196,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
         table.outlineTableColumn = column
-        table.indentationPerLevel = 13
+        table.indentationPerLevel = 16
         table.autoresizesOutlineColumn = false
         table.headerView = nil
         table.backgroundColor = .clear
@@ -157,6 +210,11 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         table.setAccessibilityLabel("笔刷库")
         table.target = self
         table.action = #selector(clicked)
+
+        let contextMenu = NSMenu()
+        contextMenu.delegate = self
+        table.menu = contextMenu
+
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -203,10 +261,22 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         needsLayout = true
     }
 
+    func clearSearch() {
+        let wasFiltering = !search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !displayedQuery.isEmpty
+        if searchControl.isExpanded {
+            searchControl.endSearch(focusButton: false, animated: false)
+        }
+        search.stringValue = ""
+        if wasFiltering {
+            reload()
+        }
+        needsLayout = true
+    }
+
     private func dismissSearch(focusButton: Bool) {
         guard searchControl.isExpanded else { return }
         searchControl.endSearch(focusButton: focusButton, animated: true)
-        let wasFiltering = !search.stringValue.isEmpty
+        let wasFiltering = !search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !displayedQuery.isEmpty
         search.stringValue = ""
         if wasFiltering { reload() }
         needsLayout = true
@@ -227,27 +297,72 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         if search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) != displayedQuery { reload() }
     }
 
+    func revealAncestors(of preset: BrushPreset) {
+        var groups = expandedGroups
+        groups.insert(preset.group)
+        studio.workspaceState.expandedBrushGroups = groups
+        let ancestors = BrushPreset.ancestorFolders(of: preset.folderPath)
+        if !ancestors.isEmpty {
+            var folders = expandedCustomFolders
+            folders.formUnion(ancestors)
+            studio.workspaceState.expandedBrushFolders = folders
+        }
+    }
+
     func reload() {
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clearingSearch = !displayedQuery.isEmpty && query.isEmpty
         displayedQuery = query
+
         let all = presets
-        let valid = Set(all.map(\.id))
-        previews = previews.filter { valid.contains($0.key) }
-        let expanded = expandedFolders
+        let customFoldersList = studio.presetStore.customFolders
         if studio.workspaceState.expandedBrushGroups == nil {
-            studio.workspaceState.expandedBrushGroups = expanded
+            studio.workspaceState.expandedBrushGroups = expandedGroups
         }
 
-        let matching = query.isEmpty ? all : all.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        if clearingSearch {
+            revealAncestors(of: studio.selectedPreset)
+        }
+
+        let groupsExpanded = expandedGroups
+        let foldersExpanded = expandedCustomFolders
+
+        let matching: [BrushPreset]
+        if query.isEmpty {
+            matching = all
+        } else {
+            matching = all.filter { preset in
+                preset.title.localizedCaseInsensitiveContains(query)
+                    || preset.group.title.localizedCaseInsensitiveContains(query)
+                    || (preset.folderPath?.localizedCaseInsensitiveContains(query) == true)
+            }
+        }
+
         let brushItems = matching.map { BrushLibraryItem(.preset($0)) }
         presetItems = Dictionary(uniqueKeysWithValues: zip(matching.map(\.id), brushItems))
+
         if query.isEmpty {
             let brushesByGroup = Dictionary(grouping: zip(matching, brushItems), by: { $0.0.group })
-            for folder in folders {
-                let children = folder.group.flatMap { brushesByGroup[$0] }?.map { $0.1 } ?? []
-                folder.children = children.isEmpty ? [BrushLibraryItem(.empty)] : children
+            var nextCustomFolderItems: [String: BrushLibraryItem] = [:]
+
+            for groupItem in groupItems {
+                guard let group = groupItem.group else { continue }
+                let members = brushesByGroup[group] ?? []
+                if group == .custom {
+                    let children = buildCustomTree(
+                        prefix: "",
+                        members: members,
+                        explicitFolders: customFoldersList,
+                        registry: &nextCustomFolderItems
+                    )
+                    groupItem.children = children.isEmpty ? [BrushLibraryItem(.empty("尚未保存笔刷"))] : children
+                } else {
+                    let items = members.map(\.1)
+                    groupItem.children = items.isEmpty ? [BrushLibraryItem(.empty("尚未保存笔刷"))] : items
+                }
             }
-            rootItems = folders
+            customFolderItems = nextCustomFolderItems
+            rootItems = groupItems
         } else {
             rootItems = brushItems
         }
@@ -255,35 +370,146 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         updating = true
         table.reloadData()
         if query.isEmpty {
-            for folder in folders {
-                if let group = folder.group, expanded.contains(group) {
-                    table.expandItem(folder)
+            for groupItem in groupItems {
+                guard let group = groupItem.group else { continue }
+                if groupsExpanded.contains(group) {
+                    table.expandItem(groupItem)
+                    if group == .custom {
+                        applyExpansionTopDown(items: groupItem.children, expandedPaths: foldersExpanded)
+                    }
                 } else {
-                    table.collapseItem(folder)
+                    table.collapseItem(groupItem)
                 }
             }
         }
         syncSelection(force: true)
+        if clearingSearch, let targetRow = row(forPresetID: studio.workspaceState.currentBrush) {
+            table.scrollRowToVisible(targetRow)
+        }
         updating = false
+
         empty.stringValue = "没有匹配的笔刷"
         empty.isHidden = query.isEmpty || !matching.isEmpty
         needsLayout = true
     }
 
-    func isFolderExpanded(_ group: BrushPresetGroup) -> Bool { expandedFolders.contains(group) }
+    private func buildCustomTree(
+        prefix: String,
+        members: [(BrushPreset, BrushLibraryItem)],
+        explicitFolders: [String],
+        registry: inout [String: BrushLibraryItem]
+    ) -> [BrushLibraryItem] {
+        var directItems: [BrushLibraryItem] = []
+        var groupedByChildName: [String: [(BrushPreset, BrushLibraryItem)]] = [:]
+
+        for pair in members {
+            let folder = BrushPreset.cleanedFolderPath(pair.0.folderPath) ?? ""
+            if folder == prefix {
+                directItems.append(pair.1)
+                continue
+            }
+            let remainder: Substring
+            if prefix.isEmpty {
+                remainder = folder[...]
+            } else if folder.hasPrefix(prefix + "/") {
+                remainder = folder.dropFirst(prefix.count + 1)
+            } else {
+                continue
+            }
+            let childName = String(remainder.split(separator: "/", maxSplits: 1).first ?? remainder)
+            groupedByChildName[childName, default: []].append(pair)
+        }
+
+        // Include explicitly persisted empty folders at this depth.
+        for path in explicitFolders {
+            let remainder: Substring
+            if prefix.isEmpty {
+                remainder = path[...]
+            } else if path.hasPrefix(prefix + "/") {
+                remainder = path.dropFirst(prefix.count + 1)
+            } else {
+                continue
+            }
+            guard !remainder.isEmpty else { continue }
+            let childName = String(remainder.split(separator: "/", maxSplits: 1).first ?? remainder)
+            if groupedByChildName[childName] == nil {
+                groupedByChildName[childName] = []
+            }
+        }
+
+        let sortedNames = groupedByChildName.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        var folderNodes: [BrushLibraryItem] = []
+        for name in sortedNames {
+            let fullPath = prefix.isEmpty ? name : "\(prefix)/\(name)"
+            let node = customFolderItems[fullPath] ?? BrushLibraryItem(.customFolder(path: fullPath, title: name))
+            registry[fullPath] = node
+            let subChildren = buildCustomTree(
+                prefix: fullPath,
+                members: groupedByChildName[name] ?? [],
+                explicitFolders: explicitFolders,
+                registry: &registry
+            )
+            node.children = subChildren.isEmpty ? [BrushLibraryItem(.empty("空文件夹"))] : subChildren
+            folderNodes.append(node)
+        }
+
+        return directItems + folderNodes
+    }
+
+    private func applyExpansionTopDown(items: [BrushLibraryItem], expandedPaths: Set<String>) {
+        for item in items {
+            guard let path = item.customFolderPath else { continue }
+            if expandedPaths.contains(path) {
+                table.expandItem(item)
+                applyExpansionTopDown(items: item.children, expandedPaths: expandedPaths)
+            } else {
+                table.collapseItem(item)
+            }
+        }
+    }
+
+    func isFolderExpanded(_ group: BrushPresetGroup) -> Bool { expandedGroups.contains(group) }
+
+    func isCustomFolderExpanded(_ path: String) -> Bool {
+        guard let cleaned = BrushPreset.cleanedFolderPath(path) else { return false }
+        return expandedCustomFolders.contains(cleaned)
+    }
 
     func toggleFolder(_ group: BrushPresetGroup) {
-        guard let folder = folders.first(where: { $0.group == group }) else { return }
+        guard let folder = groupItems.first(where: { $0.group == group }) else { return }
         if table.row(forItem: folder) >= 0 {
             if table.isItemExpanded(folder) {
                 table.collapseItem(folder)
             } else {
                 table.expandItem(folder)
+                if group == .custom {
+                    updating = true
+                    applyExpansionTopDown(items: folder.children, expandedPaths: expandedCustomFolders)
+                    updating = false
+                }
             }
         } else {
-            var expanded = expandedFolders
+            var expanded = expandedGroups
             if !expanded.insert(group).inserted { expanded.remove(group) }
             studio.workspaceState.expandedBrushGroups = expanded
+        }
+    }
+
+    func toggleCustomFolder(_ path: String) {
+        guard let cleaned = BrushPreset.cleanedFolderPath(path) else { return }
+        if let node = customFolderItems[cleaned], table.row(forItem: node) >= 0 {
+            if table.isItemExpanded(node) {
+                table.collapseItem(node)
+            } else {
+                table.expandItem(node)
+                updating = true
+                applyExpansionTopDown(items: node.children, expandedPaths: expandedCustomFolders)
+                updating = false
+            }
+        } else {
+            var expanded = expandedCustomFolders
+            if !expanded.insert(cleaned).inserted { expanded.remove(cleaned) }
+            studio.workspaceState.expandedBrushFolders = expanded
         }
     }
 
@@ -294,6 +520,12 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
 
     func row(forPresetID id: String) -> Int? {
         guard let item = presetItems[id] else { return nil }
+        let row = table.row(forItem: item)
+        return row >= 0 ? row : nil
+    }
+
+    func row(forCustomFolder path: String) -> Int? {
+        guard let cleaned = BrushPreset.cleanedFolderPath(path), let item = customFolderItems[cleaned] else { return nil }
         let row = table.row(forItem: item)
         return row >= 0 ? row : nil
     }
@@ -310,7 +542,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         if visible.length > 0 {
             for row in visible.location..<NSMaxRange(visible) {
                 guard let preset = item(at: row)?.preset,
-                      let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? PresetCell else { continue }
+                      let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? BrushPresetCellView else { continue }
                 cell.mark.isHidden = preset.id != id
             }
         }
@@ -321,6 +553,33 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     private func updateManageButton() {
         manage.isEnabled = !isImporting
     }
+
+    // MARK: - Preview Cache (LRU, keyed by BrushPreviewKey)
+
+    private func cachedPreview(for key: BrushPreviewKey) -> NSImage? {
+        guard let image = previewsByKey[key] else { return nil }
+        if let idx = previewLRU.firstIndex(of: key) {
+            previewLRU.remove(at: idx)
+            previewLRU.append(key)
+        }
+        return image
+    }
+
+    private func storePreview(_ image: NSImage, for key: BrushPreviewKey) {
+        previewsByKey[key] = image
+        if let idx = previewLRU.firstIndex(of: key) {
+            previewLRU.remove(at: idx)
+        }
+        previewLRU.append(key)
+        while previewLRU.count > Self.maxPreviewCacheEntries {
+            let evicted = previewLRU.removeFirst()
+            previewsByKey.removeValue(forKey: evicted)
+        }
+    }
+
+    func cachedPreviewCount() -> Int { previewsByKey.count }
+
+    // MARK: - NSOutlineViewDataSource & NSOutlineViewDelegate
 
     private func children(of item: Any?) -> [BrushLibraryItem] {
         if let node = item as? BrushLibraryItem { return node.children }
@@ -336,7 +595,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     }
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-        (item as? BrushLibraryItem)?.group != nil
+        (item as? BrushLibraryItem)?.isFolder == true
     }
 
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
@@ -352,47 +611,80 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         guard let node = item as? BrushLibraryItem else { return nil }
         switch node.content {
-        case let .folder(group):
+        case let .group(group):
             let identifier = NSUserInterfaceItemIdentifier("brushFolder")
             let cell = table.makeView(withIdentifier: identifier, owner: self) as? BrushFolderCell
                 ?? BrushFolderCell(frame: .zero)
             cell.identifier = identifier
             cell.nameLabel.stringValue = group.title
             cell.separator.isHidden = group == BrushPresetGroup.allCases.first
+            cell.toolTip = group.title
+            return cell
+        case let .customFolder(path, title):
+            let identifier = NSUserInterfaceItemIdentifier("brushFolder")
+            let cell = table.makeView(withIdentifier: identifier, owner: self) as? BrushFolderCell
+                ?? BrushFolderCell(frame: .zero)
+            cell.identifier = identifier
+            cell.nameLabel.stringValue = title
+            cell.separator.isHidden = true
+            cell.toolTip = path
             return cell
         case let .preset(preset):
             return presetCell(preset)
-        case .empty:
-            return Theme.label("尚未保存笔刷", 12, .regular, color: .secondaryLabelColor)
+        case let .empty(message):
+            let label = Theme.label(message, 12, .regular, color: .secondaryLabelColor)
+            return label
         }
     }
 
-    private func presetCell(_ preset: BrushPreset) -> PresetCell {
+    private func presetCell(_ preset: BrushPreset) -> BrushPresetCellView {
         let identifier = NSUserInterfaceItemIdentifier("brushCell")
-        let cell = table.makeView(withIdentifier: identifier, owner: self) as? PresetCell ?? PresetCell(frame: .zero)
+        let cell = table.makeView(withIdentifier: identifier, owner: self) as? BrushPresetCellView
+            ?? BrushPresetCellView(frame: .zero)
         cell.identifier = identifier
-        cell.nameLabel.stringValue = preset.title
-        cell.mark.isHidden = preset.id != studio.workspaceState.currentBrush
-        cell.toolTip = preset.title + " · " + String(Int(preset.recipe.size)) + " px"
-        cell.sample.image = nil
+
         var settings = BrushSettings()
         preset.recipe.apply(to: &settings)
         let key = BrushPreviewKey(settings, height: 52)
-        if let cached = previews[preset.id], cached.0 == key {
-            cell.sample.image = cached.1
-        } else if inFlight[preset.id] != key {
-            inFlight[preset.id] = key
-            let gpu = studio.engine.gpu
-            queue.async { [weak self, settings] in
-                let cg = Engine.brushPreviewImage(settings: settings, gpu: gpu, width: 244, height: 52)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.inFlight.removeValue(forKey: preset.id) == key else { return }
-                    let image = cg.map { NSImage(cgImage: $0, size: CGSize(width: 122, height: 26)) }
-                    image?.isTemplate = true
-                    self.previews[preset.id] = (key, image)
-                    if let row = self.row(forPresetID: preset.id),
-                       let cell = self.table.view(atColumn: 0, row: row, makeIfNecessary: false) as? PresetCell {
-                        cell.sample.image = image
+
+        cell.representedPresetID = preset.id
+        cell.representedPreviewKey = key
+        cell.nameLabel.stringValue = preset.title
+        cell.mark.isHidden = preset.id != studio.workspaceState.currentBrush
+        if let folder = preset.folderPath, !displayedQuery.isEmpty {
+            cell.toolTip = "\(preset.title) · \(folder) · \(Int(preset.recipe.size)) px"
+        } else {
+            cell.toolTip = "\(preset.title) · \(Int(preset.recipe.size)) px"
+        }
+
+        if let cached = cachedPreview(for: key) {
+            cell.sample.image = cached
+        } else {
+            cell.sample.image = nil
+            if !inFlightKeys.contains(key) {
+                inFlightKeys.insert(key)
+                let gpu = studio.engine.gpu
+                queue.async { [weak self, settings] in
+                    let cg = Engine.brushPreviewImage(settings: settings, gpu: gpu, width: 244, height: 52)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.inFlightKeys.remove(key)
+                        guard let cg else { return }
+                        let image = NSImage(cgImage: cg, size: CGSize(width: 122, height: 26))
+                        image.isTemplate = true
+                        self.storePreview(image, for: key)
+
+                        // Update only visible cells whose current preset & preview key still match.
+                        let visible = self.table.rows(in: self.table.visibleRect)
+                        guard visible.length > 0 else { return }
+                        for row in visible.location..<NSMaxRange(visible) {
+                            guard let rowPreset = self.item(at: row)?.preset,
+                                  let visibleCell = self.table.view(atColumn: 0, row: row, makeIfNecessary: false) as? BrushPresetCellView,
+                                  visibleCell.representedPresetID == rowPreset.id,
+                                  visibleCell.representedPreviewKey == key
+                            else { continue }
+                            visibleCell.sample.image = image
+                        }
                     }
                 }
             }
@@ -401,37 +693,117 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
-        guard !updating, let preset = item(at: table.selectedRow)?.preset else { return }
-        let byKeyboard = NSApp.currentEvent?.type == .keyDown
-        studio.selectPreset(preset, focusCanvas: !byKeyboard)
-        if byKeyboard { window?.makeFirstResponder(table) }
+        guard !updating else { return }
+        if let preset = item(at: table.selectedRow)?.preset {
+            let byKeyboard = NSApp.currentEvent?.type == .keyDown
+            studio.selectPreset(preset, focusCanvas: !byKeyboard)
+            if byKeyboard { window?.makeFirstResponder(table) }
+        }
+        updateManageButton()
     }
 
-    func outlineViewItemDidExpand(_ notification: Notification) { updateFolderExpansion() }
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        handleFolderExpansionChange(notification, expanded: true)
+    }
 
-    func outlineViewItemDidCollapse(_ notification: Notification) { updateFolderExpansion() }
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        handleFolderExpansionChange(notification, expanded: false)
+    }
 
-    private func updateFolderExpansion() {
-        guard !updating else { return }
-        studio.workspaceState.expandedBrushGroups = Set(
-            folders.compactMap { table.isItemExpanded($0) ? $0.group : nil })
+    private func handleFolderExpansionChange(_ notification: Notification, expanded: Bool) {
+        guard !updating, let node = notification.userInfo?["NSObject"] as? BrushLibraryItem else { return }
+        switch node.content {
+        case let .group(group):
+            var set = expandedGroups
+            if expanded { set.insert(group) } else { set.remove(group) }
+            studio.workspaceState.expandedBrushGroups = set
+            if expanded && group == .custom {
+                updating = true
+                applyExpansionTopDown(items: node.children, expandedPaths: expandedCustomFolders)
+                updating = false
+            }
+        case let .customFolder(path, _):
+            var set = expandedCustomFolders
+            if expanded { set.insert(path) } else { set.remove(path) }
+            studio.workspaceState.expandedBrushFolders = set
+            if expanded {
+                updating = true
+                applyExpansionTopDown(items: node.children, expandedPaths: set)
+                updating = false
+            }
+        case .preset, .empty:
+            break
+        }
         updateManageButton()
     }
 
     @objc private func clicked() {
         let row = table.clickedRow
         guard let item = item(at: row) else { return }
-        if let group = item.group {
-            if let event = NSApp.currentEvent, event.window === window,
-               [.leftMouseDown, .leftMouseUp].contains(event.type),
-               table.frameOfOutlineCell(atRow: row).contains(table.convert(event.locationInWindow, from: nil)) {
-                return
-            }
+        if let event = NSApp.currentEvent, event.window === window,
+           [.leftMouseDown, .leftMouseUp].contains(event.type),
+           item.isFolder,
+           table.frameOfOutlineCell(atRow: row).contains(table.convert(event.locationInWindow, from: nil)) {
+            return
+        }
+        switch item.content {
+        case let .group(group):
             toggleFolder(group)
-        } else if studio.tool != .brush, let preset = item.preset {
-            studio.selectPreset(preset)
+        case let .customFolder(path, _):
+            toggleCustomFolder(path)
+        case let .preset(preset):
+            if studio.tool != .brush {
+                studio.selectPreset(preset)
+            }
+        case .empty:
+            break
         }
     }
+
+    // MARK: - Context Menu & Manage Menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let clickedItem = item(at: table.clickedRow)
+        if let preset = clickedItem?.preset, preset.group == .custom {
+            studio.item(menu, "重命名…") { [weak self] in self?.namePreset(renaming: preset) }
+            studio.item(menu, "移动到文件夹…") { [weak self] in self?.promptMovePreset(preset) }
+            menu.addItem(.separator())
+            studio.item(menu, "删除笔刷…") { [weak self] in self?.confirmDelete(preset) }
+        } else if let folderPath = clickedItem?.customFolderPath {
+            studio.item(menu, "新建子文件夹…") { [weak self] in self?.promptCreateFolder(parentPath: folderPath) }
+            studio.item(menu, "重命名文件夹…") { [weak self] in self?.promptRenameFolder(folderPath) }
+            menu.addItem(.separator())
+            studio.item(menu, "删除文件夹…") { [weak self] in self?.confirmDeleteFolder(folderPath) }
+        } else {
+            studio.item(menu, "导入外部笔刷…") { [weak self] in self?.importExternalBrushes() }
+            studio.item(menu, "新建文件夹…") { [weak self] in self?.promptCreateFolder(parentPath: nil) }
+        }
+    }
+
+    private func showManageMenu() {
+        let menu = NSMenu()
+        studio.item(menu, "导入外部笔刷…") { [weak self] in self?.importExternalBrushes() }
+        studio.item(menu, "新建文件夹…") { [weak self] in self?.promptCreateFolder(parentPath: nil) }
+
+        if let folderPath = item(at: table.selectedRow)?.customFolderPath {
+            menu.addItem(.separator())
+            studio.item(menu, "新建子文件夹…") { [weak self] in self?.promptCreateFolder(parentPath: folderPath) }
+            studio.item(menu, "重命名文件夹…") { [weak self] in self?.promptRenameFolder(folderPath) }
+            studio.item(menu, "删除文件夹…") { [weak self] in self?.confirmDeleteFolder(folderPath) }
+        } else {
+            let preset = studio.selectedPreset
+            if preset.group == .custom {
+                menu.addItem(.separator())
+                studio.item(menu, "重命名…") { [weak self] in self?.namePreset(renaming: preset) }
+                studio.item(menu, "移动到文件夹…") { [weak self] in self?.promptMovePreset(preset) }
+                studio.item(menu, "删除笔刷…") { [weak self] in self?.confirmDelete(preset) }
+            }
+        }
+        menu.popUp(positioning: nil, at: CGPoint(x: 0, y: manage.bounds.height), in: manage)
+    }
+
+    // MARK: - Preset & Folder CRUD Sheets
 
     private func namePreset(renaming preset: BrushPreset? = nil) {
         let recipe = studio.currentBrushRecipe
@@ -452,9 +824,10 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
                 if let preset {
                     saved = try self.studio.presetStore.rename(id: preset.id, title: field.stringValue)
                 } else {
-                    saved = try self.studio.presetStore.add(title: field.stringValue, recipe: recipe)
+                    let targetFolder = self.item(at: self.table.selectedRow)?.customFolderPath
+                    saved = try self.studio.presetStore.add(title: field.stringValue, recipe: recipe, folderPath: targetFolder)
                 }
-                self.studio.workspaceState.expandedBrushGroups = self.expandedFolders.union([.custom])
+                self.revealAncestors(of: saved)
                 self.search.stringValue = ""
                 self.studio.selectPreset(saved)
                 self.reload()
@@ -464,17 +837,136 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         field.selectText(nil)
     }
 
-    private func showManageMenu() {
-        let menu = NSMenu()
-        studio.item(menu, "导入外部笔刷…") { [weak self] in self?.importExternalBrushes() }
-        let preset = studio.selectedPreset
-        if preset.group == .custom && row(forPresetID: preset.id) != nil {
-            menu.addItem(.separator())
-            studio.item(menu, "重命名…") { [weak self] in self?.namePreset(renaming: preset) }
-            studio.item(menu, "删除笔刷…") { [weak self] in self?.confirmDelete(preset) }
+    private func promptMovePreset(_ preset: BrushPreset) {
+        guard let host = window else { return }
+        let alert = NSAlert()
+        alert.messageText = "移动“\(preset.title)”"
+        alert.informativeText = "输入或选择文件夹路径（使用“/”嵌套子文件夹，留空移至自定义根目录）。"
+        let combo = NSComboBox(frame: CGRect(x: 0, y: 0, width: 260, height: 26))
+        combo.usesDataSource = false
+        combo.completes = true
+        combo.addItems(withObjectValues: studio.presetStore.customFolders)
+        combo.stringValue = preset.folderPath ?? ""
+        combo.placeholderString = "例如：人物/线稿"
+        combo.setAccessibilityLabel("目标文件夹路径")
+        alert.accessoryView = combo
+        alert.window.initialFirstResponder = combo
+        alert.addButton(withTitle: "移动")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: host) { [weak self] result in
+            guard result == .alertFirstButtonReturn, let self else { return }
+            do {
+                let moved = try self.studio.presetStore.move(id: preset.id, toFolder: combo.stringValue)
+                self.revealAncestors(of: moved)
+                self.reload()
+                if let row = self.row(forPresetID: moved.id) { self.table.scrollRowToVisible(row) }
+            } catch { self.studio.alert(error) }
         }
-        menu.popUp(positioning: nil, at: CGPoint(x: 0, y: manage.bounds.height), in: manage)
+        combo.selectText(nil)
     }
+
+    private func promptCreateFolder(parentPath: String?) {
+        guard let host = window else { return }
+        let alert = NSAlert()
+        alert.messageText = parentPath == nil ? "新建文件夹" : "新建子文件夹"
+        alert.informativeText = parentPath == nil
+            ? "输入文件夹名称或嵌套路径（例如：人物/线稿）。"
+            : "将在“\(parentPath!)”下创建子文件夹。"
+        let field = NSTextField(string: "")
+        field.placeholderString = parentPath == nil ? "例如：人物/线稿" : "子文件夹名称"
+        field.frame.size = CGSize(width: 244, height: 24)
+        field.setAccessibilityLabel("文件夹名称")
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "创建")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: host) { [weak self] result in
+            guard result == .alertFirstButtonReturn, let self else { return }
+            let raw = parentPath.map { "\($0)/\(field.stringValue)" } ?? field.stringValue
+            do {
+                let created = try self.studio.presetStore.createFolder(raw)
+                self.studio.workspaceState.expandedBrushGroups = self.expandedGroups.union([.custom])
+                var folders = self.expandedCustomFolders
+                folders.formUnion(BrushPreset.ancestorFolders(of: created))
+                self.studio.workspaceState.expandedBrushFolders = folders
+                self.reload()
+                if let row = self.row(forCustomFolder: created) { self.table.scrollRowToVisible(row) }
+            } catch { self.studio.alert(error) }
+        }
+    }
+
+    private func promptRenameFolder(_ oldPath: String) {
+        guard let host = window else { return }
+        let alert = NSAlert()
+        alert.messageText = "重命名文件夹"
+        alert.informativeText = "可修改名称或完整嵌套路径，子文件夹及笔刷归属会一并更新。"
+        let field = NSTextField(string: oldPath)
+        field.frame.size = CGSize(width: 260, height: 24)
+        field.setAccessibilityLabel("文件夹路径")
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: host) { [weak self] result in
+            guard result == .alertFirstButtonReturn, let self else { return }
+            do {
+                let renamed = try self.studio.presetStore.renameFolder(oldPath, to: field.stringValue)
+                var folders = self.expandedCustomFolders
+                let oldPrefix = oldPath + "/"
+                let updated = Set(folders.map { path -> String in
+                    if path == oldPath { return renamed }
+                    if path.hasPrefix(oldPrefix) { return renamed + "/" + path.dropFirst(oldPrefix.count) }
+                    return path
+                })
+                folders = updated.union(BrushPreset.ancestorFolders(of: renamed))
+                self.studio.workspaceState.expandedBrushFolders = folders
+                self.reload()
+                if let row = self.row(forCustomFolder: renamed) { self.table.scrollRowToVisible(row) }
+            } catch { self.studio.alert(error) }
+        }
+        field.selectText(nil)
+    }
+
+    private func confirmDeleteFolder(_ folderPath: String) {
+        guard let host = window else { return }
+        let alert = NSAlert()
+        alert.messageText = "删除文件夹“\(folderPath)”？"
+        alert.informativeText = "文件夹内的自定义笔刷将移至上级目录（不会丢失笔刷）。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "删除文件夹").hasDestructiveAction = true
+        alert.beginSheetModal(for: host) { [weak self] result in
+            guard result == .alertSecondButtonReturn, let self else { return }
+            do {
+                try self.studio.presetStore.deleteFolder(folderPath, removePresets: false)
+                let prefix = folderPath + "/"
+                self.studio.workspaceState.expandedBrushFolders = self.expandedCustomFolders.filter {
+                    $0 != folderPath && !$0.hasPrefix(prefix)
+                }
+                self.reload()
+            } catch { self.studio.alert(error) }
+        }
+    }
+
+    private func confirmDelete(_ preset: BrushPreset) {
+        guard let host = window else { return }
+        let alert = NSAlert()
+        alert.messageText = "删除“" + preset.title + "”？"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "删除").hasDestructiveAction = true
+        alert.beginSheetModal(for: host) { [weak self] result in
+            guard result == .alertSecondButtonReturn, let self else { return }
+            do {
+                try self.studio.presetStore.remove(id: preset.id)
+                if self.studio.workspaceState.currentBrush == preset.id {
+                    self.studio.selectPreset(BrushCatalog.factoryPreset(for: preset.recipe.brush))
+                }
+                self.studio.workspaceState.edits.removeValue(forKey: preset.id)
+                self.reload()
+            } catch { self.studio.alert(error) }
+        }
+    }
+
+    // MARK: - External Brush Import
 
     func importExternalBrushes() {
         guard !isImporting else {
@@ -529,11 +1021,14 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
                     self.studio.alert(error)
                 case let .success(batch):
                     if batch.report.imported > 0 {
-                        self.studio.workspaceState.expandedBrushGroups = self.expandedFolders.union([.custom])
-                        self.search.stringValue = ""
-                        if let firstID = batch.report.firstID, let firstPreset = self.studio.presetStore.preset(id: firstID) {
+                        if let firstID = batch.report.firstID,
+                           let firstPreset = self.studio.presetStore.preset(id: firstID) {
+                            self.revealAncestors(of: firstPreset)
                             self.studio.selectPreset(firstPreset)
+                        } else {
+                            self.studio.workspaceState.expandedBrushGroups = self.expandedGroups.union([.custom])
                         }
+                        self.search.stringValue = ""
                         self.reload()
                         if let firstID = batch.report.firstID, let row = self.row(forPresetID: firstID) {
                             self.table.scrollRowToVisible(row)
@@ -575,25 +1070,6 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
             alert.beginSheetModal(for: host)
         } else {
             alert.runModal()
-        }
-    }
-
-    private func confirmDelete(_ preset: BrushPreset) {
-        guard let host = window else { return }
-        let alert = NSAlert()
-        alert.messageText = "删除“" + preset.title + "”？"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "删除").hasDestructiveAction = true
-        alert.beginSheetModal(for: host) { [weak self] result in
-            guard result == .alertSecondButtonReturn, let self else { return }
-            do {
-                try self.studio.presetStore.remove(id: preset.id)
-                if self.studio.workspaceState.currentBrush == preset.id {
-                    self.studio.selectPreset(BrushCatalog.factoryPreset(for: preset.recipe.brush))
-                }
-                self.studio.workspaceState.edits.removeValue(forKey: preset.id)
-                self.reload()
-            } catch { self.studio.alert(error) }
         }
     }
 }
