@@ -157,11 +157,30 @@ func verifyLiquify(_ gpu: GPU) throws {
     }
     guard try packetized(1) == packetized(40) else { throw InkError("推移结果受到系统输入分包影响") }
 
+    let horizontal = liquifyFixture(gpu) { _, y in SIMD4(repeating: y >= 60 ? 255 : 0) }
+    func crossEdge(_ count: Int) throws -> [UInt8] {
+        engine.replace(horizontal)
+        try begin(.push, 500.5, 20.5, size: 8)
+        for i in 1...count {
+            let f = CGFloat(i) / CGFloat(count)
+            engine.moveLiquify(sample(500.5 + 40 * f, 20.5 + 80 * f))
+        }
+        engine.endStroke()
+        return try engine.readActiveLayerPixels()
+    }
+    guard try crossEdge(1) == crossEdge(80) else { throw InkError("斜拖出画布的路径受事件分包影响") }
+
     engine.replace(line)
     try begin(.push, 244.5, 64.5, size: 128)
     engine.moveLiquify(sample(246.5,64.5))
     engine.endStroke()
     engine.undo()
+    try begin(.push, 244.5, 64.5, size: 128)
+    engine.moveLiquify(sample(260.5,64.5))
+    engine.redo()
+    guard engine.stroke == nil, engine.past.count == 1 else { throw InkError("重做未结束当前液化") }
+    engine.undo()
+    guard try engine.readActiveLayerPixels() == original else { throw InkError("重做将液化预览写入撤销快照") }
     engine.mask = PixelMask([255], 520, 128, gpu, in: CGRect(x: 244, y: 64, width: 1, height: 1))
     try begin(.push, 244.5,64.5, size: 128)
     engine.moveLiquify(sample(245.5,64.5))

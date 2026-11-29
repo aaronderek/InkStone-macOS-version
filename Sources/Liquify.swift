@@ -122,9 +122,8 @@ extension Engine {
     func moveLiquify(_ sample: Sample) {
         guard let stroke, let state = stroke.liquify else { return }
         let last = state.previous, r = state.radius
-        var next = sample
-        next.point = CGPoint(x: clamp(sample.point.x, -r, CGFloat(doc.width) + r),
-                             y: clamp(sample.point.y, -r, CGFloat(doc.height) + r))
+        let next = sample
+        guard next.point.x.isFinite, next.point.y.isFinite, next.time.isFinite, next.pressure.isFinite else { return }
         state.previous = next
         let distance = last.point.distance(next.point)
         let dt = clamp(next.time - last.time, 0, 0.1)
@@ -142,13 +141,31 @@ extension Engine {
                 : V2(Float(0.72 * travel / r) * gain, 0)
             return V4(Float(point.point.x), Float(point.point.y), step.x, step.y)
         }
-        while state.travel + length - consumed >= spacing {
-            consumed += spacing - state.travel
-            let f = min(1, consumed / length)
+        func interpolated(at offset: CGFloat) -> Sample {
+            let f = min(1, offset / length)
             var point = next
             point.point = CGPoint(x: last.point.x + (next.point.x - last.point.x) * f,
                                   y: last.point.y + (next.point.y - last.point.y) * f)
             point.pressure = last.pressure + (next.pressure - last.pressure) * Float(f)
+            return point
+        }
+        // Skip invisible checkpoints only after interpolation. Clamping endpoints would
+        // change the slope of a diagonal drag crossing the canvas boundary.
+        let visible = doc.bounds.insetBy(dx: -r - 2, dy: -r - 2)
+        while state.travel + length - consumed >= spacing {
+            let start = interpolated(at: consumed).point
+            let end = next.point
+            if state.previewBounds.isNull,
+               max(start.x,end.x) < visible.minX || min(start.x,end.x) > visible.maxX
+                || max(start.y,end.y) < visible.minY || min(start.y,end.y) > visible.maxY {
+                let steps = floor((state.travel + length - consumed) / spacing)
+                consumed += steps * spacing - state.travel
+                state.anchor = interpolated(at: consumed)
+                state.travel = 0
+                break
+            }
+            consumed += spacing - state.travel
+            let point = interpolated(at: consumed)
             guard submitLiquify(dab(to: point, travel: spacing), stroke, state, checkpoint: true) else { return }
             state.anchor = point
             state.travel = 0
