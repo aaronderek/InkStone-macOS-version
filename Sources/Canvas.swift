@@ -740,6 +740,7 @@ final class CanvasStage: NSView, MTKViewDelegate {
     }
 
     func redraw() {
+        input.finishLiquifyIfViewChanged()
         syncMetalColorSpace()
         let transform = docToView
         let documentBounds = engine.doc.bounds
@@ -839,7 +840,7 @@ final class CanvasStage: NSView, MTKViewDelegate {
     }
 }
 
-private enum Gesture { case idle, paint, fill, willow, gradient, pan, rotate, rotateReleased, zoom, zoomReleased, pick, lasso, transform, wander }
+private enum Gesture { case idle, paint, liquify, fill, willow, gradient, pan, rotate, rotateReleased, zoom, zoomReleased, pick, lasso, transform, wander }
 
 private struct GradientDrag {
     let onMask: Bool
@@ -941,6 +942,9 @@ final class CanvasInput: NSView {
     var isImageDropTarget = false
     private var eraserDevices = Set<Int>()
     private var ignoreTabletUntilLift = false
+    private var liquifyDevice: Int?
+    private var interruptedLiquifyDevices = Set<Int>()
+    private var liquifyView: CGAffineTransform?
     private var pointerMonitor: Any?
 
     private var wandSession: WandDragSession?
@@ -978,6 +982,7 @@ final class CanvasInput: NSView {
         } else {
             eraserDevices.remove(id)
         }
+        if !e.isEnteringProximity, liquifyDevice == id { endContact() }
         if !e.isEnteringProximity || eraserDevices.contains(id) {
             clearLiveTip()
         }
@@ -1040,9 +1045,9 @@ final class CanvasInput: NSView {
     }
 
     private func showsTip(at point: CGPoint) -> Bool {
-        [.brush, .eraser, .smudge].contains(studio.tool) && !spaceHeld && rotationKeyCode == nil
+        [.brush, .eraser, .smudge, .liquify].contains(studio.tool) && !spaceHeld && rotationKeyCode == nil
             && zoomKeyCode == nil && gesture != .zoom && gesture != .zoomReleased
-            && (gesture == .paint || (gesture == .idle && !optionHeld))
+            && (gesture == .paint || gesture == .liquify || (gesture == .idle && (!optionHeld || studio.tool == .liquify)))
             && bounds.contains(point) && engine.doc.bounds.contains(stage.docPoint(point))
     }
 
@@ -1165,6 +1170,7 @@ final class CanvasInput: NSView {
 
     override func mouseDown(with e: NSEvent) {
         guard gesture == .idle else { return }
+        if e.type == .leftMouseDown, isTabletPoint(e) { interruptedLiquifyDevices.remove(Int(e.deviceID)) }
         ignoreTabletUntilLift = false
         let v = position(e)
         guard receivesPointer(at: v) else {
@@ -1223,6 +1229,26 @@ final class CanvasInput: NSView {
             updatePointer()
             previousColor = studio.settings.color
             pick(p)
+            return
+        }
+        if tool == .liquify {
+            let mode = studio.liquifyMode.displayedWithReflection(stage.flippedH != stage.flippedV)
+            guard engine.beginLiquify(liquifySample(e), mode: mode, size: studio.liquifySize) else { return }
+            gesture = .liquify
+            liquifyView = stage.docToView
+            liquifyDevice = isTabletPoint(e) ? Int(e.deviceID) : nil
+            if studio.liquifyMode != .push {
+                let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+                    guard let self, let state = self.engine.stroke?.liquify else { return }
+                    var held = state.previous
+                    held.time = ProcessInfo.processInfo.systemUptime
+                    if held.time - state.previous.time >= 1.0 / 90 { self.engine.moveLiquify(held) }
+                }
+                ticker = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+            updatePointer()
+            needsDisplay = true
             return
         }
         if tool == .willow {
@@ -1443,7 +1469,38 @@ final class CanvasInput: NSView {
         }
     }
 
+    func finishLiquifyIfViewChanged() {
+        if let view = liquifyView, view != stage.docToView { endContact() }
+    }
+
+    private func liquifySample(_ event: NSEvent) -> Sample {
+        var sample = penSample(event)
+        sample.time = ProcessInfo.processInfo.systemUptime
+        if isTabletPoint(event), event.pressure <= 0, let previous = engine.stroke?.liquify?.previous {
+            sample.pressure = previous.pressure
+        }
+        return sample
+    }
+
+    @discardableResult func cancelLiquifyContact() -> Bool {
+        guard gesture == .liquify else { return false }
+        engine.cancelLiquify()
+        endContact()
+        return true
+    }
+
     func endContact() {
+        if gesture == .liquify {
+            ticker?.invalidate()
+            ticker = nil
+            if let device = liquifyDevice { interruptedLiquifyDevices.insert(device) }
+            liquifyDevice = nil
+            liquifyView = nil
+            gesture = .idle
+            if engine.stroke?.liquify != nil { engine.endStroke() }
+            needsDisplay = true
+            return
+        }
         if cancelWillowContact() { return }
         guard gesture == .paint else { return }
         ticker?.invalidate()
@@ -1539,10 +1596,13 @@ final class CanvasInput: NSView {
     }
 
     override func mouseDragged(with e: NSEvent) {
+        finishLiquifyIfViewChanged()
+        if let device = liquifyDevice, isTabletPoint(e), device != Int(e.deviceID) { return }
         let v = position(e)
         let p = stage.docPoint(v)
         movePointer(to: v)
         switch gesture {
+        case .liquify: engine.moveLiquify(liquifySample(e))
         case .paint: add(e)
         case .gradient:
             if let start = gradientDrag?.start {
@@ -1598,11 +1658,20 @@ final class CanvasInput: NSView {
     }
 
     override func mouseUp(with e: NSEvent) {
+        finishLiquifyIfViewChanged()
+        if isTabletPoint(e) {
+            interruptedLiquifyDevices.remove(Int(e.deviceID))
+            if let device = liquifyDevice, device != Int(e.deviceID) { return }
+        }
         ignoreTabletUntilLift = false
         let v = position(e)
         let p = stage.docPoint(v)
         hover = v
         switch gesture {
+        case .liquify:
+            engine.moveLiquify(liquifySample(e))
+            liquifyDevice = nil
+            endContact()
         case .paint:
             if !isTabletPoint(e) || e.pressure > 0 {
                 add(e)
@@ -1669,6 +1738,10 @@ final class CanvasInput: NSView {
     }
 
     override func tabletPoint(with e: NSEvent) {
+        if isTabletPoint(e), interruptedLiquifyDevices.contains(Int(e.deviceID)) {
+            if e.pressure <= 0 { interruptedLiquifyDevices.remove(Int(e.deviceID)) }
+            return
+        }
         if ignoreTabletUntilLift {
             if e.pressure <= 0 { ignoreTabletUntilLift = false }
             return
@@ -1923,7 +1996,9 @@ final class CanvasInput: NSView {
         } else if showsTip(at: p) {
             let tool = sampler?.tool ?? studio.tool
             let settings = sampler?.settings ?? studio.strokeSettings(for: tool)
-            let radius = settings.size * stage.zoom / 2
+            let liquifyDiameter = engine.stroke?.liquify.map { 2 * $0.radius } ?? studio.liquifySize
+            let diameter = tool == .liquify ? liquifyDiameter : settings.size
+            let radius = diameter * stage.zoom / 2
             let tipPath: NSBezierPath
             if tool == .brush || tool == .eraser {
                 let prof = settings.strokeProfile(for: tool)

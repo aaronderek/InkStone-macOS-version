@@ -2581,10 +2581,10 @@ private func testSketchBrushPresets(_ g: GPU, _ c: inout Check) throws {
         sideSoft.width > firmSoft.width * 1.7, "结构铅笔倾斜时保持细线，另外两款可用侧锋铺灰")
 }
 private func testAboutCredits(_ c: inout Check) throws {
-    try c.test(AppCredits.version() == "1.1.3", "AppCredits 版本号应为 1.1.3")
+    try c.test(AppCredits.version() == "1.1.5", "AppCredits 版本号应为 1.1.5")
     try c.test(
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) == "1.1.3",
-        "Info.plist CFBundleShortVersionString 应为 1.1.3"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) == "1.1.5",
+        "Info.plist CFBundleShortVersionString 应为 1.1.5"
     )
     try c.test(AppCredits.copyright() == "© TigerMaxxin 2026", "AppCredits 版权信息应为 © TigerMaxxin 2026")
     try c.test(
@@ -2602,7 +2602,7 @@ private func testAboutCredits(_ c: inout Check) throws {
     _ = NSApplication.shared
     let about = AboutWindowController()
     try c.test(about.window != nil, "关于窗口应成功创建")
-    try c.test(about.versionText == "版本 1.1.3", "关于窗口应显示版本 1.1.3")
+    try c.test(about.versionText == "版本 1.1.5", "关于窗口应显示版本 1.1.5")
     try c.test(about.copyrightText == "© TigerMaxxin 2026", "关于窗口应显示 © TigerMaxxin 2026")
     let labels = about.window?.contentView?.subviews.compactMap { view -> [String] in
         if let tf = view as? NSTextField { return [tf.stringValue] }
@@ -2725,6 +2725,12 @@ func runVerification() throws {
     }
     let gpu = try GPU()
     print("Metal:", gpu.device.name)
+    if CommandLine.arguments.contains("--liquify") {
+        try verifyLiquify(gpu)
+        try verifyLiquifyControls(gpu)
+        try profileLiquify(gpu)
+        return
+    }
     if CommandLine.arguments.contains("--layer-masks") {
         try verifyLayerMasks(gpu)
         try verifyLayerMaskControls(gpu)
@@ -2864,6 +2870,7 @@ func runVerification() throws {
         return
     }
     try checkOptimizations()
+    try verifyLiquify(gpu)
     try verifyLayerMasks(gpu)
     try verifyWillow(gpu)
     try verifyPlaceImageAsLayer(gpu)
@@ -2898,6 +2905,7 @@ func runVerification() throws {
     try benchmark(gpu)
     print("PASS:", c.count, "checks")
     if CommandLine.arguments.contains("--interface") {
+        try verifyLiquifyControls(gpu)
         try verifyLayerMaskControls(gpu)
         try verifyWillowControls(gpu)
         try verifyLayerAndReferenceControls(gpu)

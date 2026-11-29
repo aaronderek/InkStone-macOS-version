@@ -7,7 +7,7 @@
 **为 Apple 芯片 Mac 打造的原生 Metal 绘画应用**  
 38 波段光谱颜料混色 · 亚毫秒级 GPU 笔刷引擎 · macOS 原生 Liquid Glass 工作区
 
-[![Release](https://img.shields.io/badge/Release-v1.1.3-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.1.5-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square)](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)
 [![Tech](https://img.shields.io/badge/Swift%205-Metal%20%2B%20AppKit-f05138?style=flat-square)](#从源码构建与验证)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
@@ -24,12 +24,14 @@
 
 ## 下载与安装
 
-前往 **[GitHub Releases](https://github.com/aaronderek/InkStone-macOS-version/releases/latest)** 下载最新发行版（当前版本 **v1.1.3**）：
+**v1.1.5 新增液化工具。** 在画室按 `Q`，即可推移线稿、调整局部轮廓或旋转纹理。[查看本版更新](docs/releases/v1.1.5.md)
+
+安装包在版本发布后可从 [GitHub Releases](https://github.com/aaronderek/InkStone-macOS-version/releases) 下载。
 
 | 安装包格式 | 适用场景 | 安装方式 |
 | --- | --- | --- |
-| **`InkStone-1.1.3-macOS-arm64.dmg`** | 推荐下载 | 双击挂载磁盘映像，将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
-| **`InkStone-1.1.3-macOS-arm64.zip`** | 压缩包直装 | 解压后将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
+| **`InkStone-1.1.5-macOS-arm64.dmg`** | 推荐下载 | 双击挂载磁盘映像，将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
+| **`InkStone-1.1.5-macOS-arm64.zip`** | 压缩包直装 | 解压后将 `Inkstone.app` 拖入 `Applications`（应用程序）文件夹 |
 
 ### 系统要求
 
@@ -99,6 +101,7 @@
 - **独立参考图浮窗**：从左侧工具栏或「视图 → 参考图」打开独立参考图浮窗，配备极简透明顶栏控件，支持窗口置顶切换、捏合缩放、拖拽平移与重启自动恢复快照。
 - **非破坏性图层蒙版**：支持从选区生成、黑/白初始化、点击蒙版缩略图直接绘画/拉渐变、`⌥` 单击单独预览灰阶、`⇧` 单击停用、`⌘` 单击载入选区、反相与应用/合并。
 - **精准选区与变换**：自由套索（`L`）、感知魔棒（`W`，拖动左右实时调节容差，支持连续选取 / 取样所有图层 / 平滑边缘 / 羽化与扩展）、自由变换（`⌘T`，移动 / 缩放 / 旋转 / `⌥` 斜切 / 水平垂直翻转 / 旋转 90°）。
+- **液化（`Q`）** 在左侧「自由变换」上方选中液化，从底栏选择推移、膨胀、收缩或双向旋转。滑块、数值输入和 `[` / `]` 均可调整直径（8–1024 px）。推移跟随拖动，其他模式可按住持续作用。按 `Esc` 取消当前笔，抬笔后可逐笔撤销。
 
 ### 🌈 广色域、文件格式与作品保护
 - **广色域工作流**：支持 **sRGB**、**Display P3**、**Adobe RGB** 色彩配置文件与色轮 / RGB / HSL / LAB 多模式取色。
@@ -123,6 +126,8 @@
 | 实感鬃毛 | 512 px | 0.27 ms | 0.49 ms | 0.60 ms |
 | 双轴涂抹 | 512 px | 0.19 ms | 0.83 ms | 0.91 ms |
 
+液化使用单独的推移测试。在同一台 M5 Max 的 3000 × 4000 单绘画层上，预热 10 次后计时 60 次，包含形变、图层合成和等待 GPU 完成。180、512、1024 px 三档直径的 P95 分别为 **0.56、0.47、1.22 ms**。屏幕呈现延迟与实体数位笔手感需在使用设备上测量。
+
 - **256 × 256 稀疏分块引擎**：纯色整层与复制图层自动共享纹理，落笔后仅重算与合成触及块，优先渲染当前可视区域。
 - **异步快照保存与分层撤销**：`⌘S` 基于固定画稿版本异步落盘，保存期间可继续绘制；最多保留 72 步历史并在内存紧张时将较早差分无损换页至有上限的临时磁盘缓存。
 
@@ -139,7 +144,7 @@
 | --- | --- |
 | 画笔、橡皮、涂抹、吸管 | `B`、`E`、`S`、`I` |
 | 柳叶笔、切换柳叶铺色/擦除 | `K`、`⇧K` |
-| 套索、魔棒、移动、自由变换 | `L`、`W`、`V`、`⌘T` |
+| 套索、魔棒、移动、液化、自由变换 | `L`、`W`、`V`、`Q`、`⌘T` |
 | 临时取色、画布平移 | 按住 `Option`、按住 `空格` 拖动 |
 | 平滑缩放画布视图、切换缩放工具 | 按住 `Z` 上下/左右拖动、轻按 `Z` |
 | 连续旋转画布视图、回正 | 按住 `R` 绕画布中心拖动、反斜杠 `\` |
@@ -178,6 +183,7 @@
 # 3. 运行自动化验证
 ./Scripts/build.sh --test --about       # 版本、版权与开源许可元数据校验
 ./Scripts/build.sh --test --interface   # 全量引擎 + 原生窗口交互测试
+./Scripts/build.sh --test --liquify     # 液化像素、窗口交互与三档直径的性能测试
 ./Scripts/build.sh --test --workspace   # 工作区与浮动面板状态测试
 ```
 

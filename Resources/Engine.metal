@@ -608,3 +608,101 @@ kernel void pasteLayerMask(texture2d<float,access::write> out [[texture(0)]],
     float gray = dot(ink.rgb, float3(.2126f,.7152f,.0722f)) * coverage + old.read(p).r * (1 - ink.a * coverage);
     out.write(float4(float3(gray), 1), p);
 }
+
+// Sparse, immutable source tiles are addressed in document coordinates, including
+// all sixteen taps of the Catmull-Rom reconstruction at a tile or canvas edge.
+struct LiquifyTile { texture2d<float, access::read> pixels; };
+
+inline float4 liquifyTexel(device const LiquifyTile *source, int2 p, uint4 geometry) {
+    uint2 pixel = uint2(clamp(p, int2(0), int2(geometry.xy) - 1));
+    uint side = geometry.z;
+    uint columns = (geometry.x + side - 1) / side;
+    return source[pixel.y / side * columns + pixel.x / side].pixels.read(pixel % side);
+}
+
+inline float4 cubicWeights(float t) {
+    float t2 = t*t, t3 = t2*t;
+    return float4(-0.5f*t + t2 - 0.5f*t3, 1.f - 2.5f*t2 + 1.5f*t3,
+                  0.5f*t + 2.f*t2 - 1.5f*t3, -0.5f*t2 + 0.5f*t3);
+}
+
+inline float4 liquifyColor(device const LiquifyTile *source, float2 at, uint4 geometry) {
+    int2 base = int2(floor(at));
+    float4 wx = cubicWeights(fract(at.x)), wy = cubicWeights(fract(at.y));
+    float4 result = 0, low = 1, high = 0;
+    for (int y = 0; y < 4; ++y) {
+        float4 row = 0;
+        for (int x = 0; x < 4; ++x) {
+            float4 texel = liquifyTexel(source, base + int2(x-1, y-1), geometry);
+            row += wx[x] * texel;
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
+                low = min(low, texel);
+                high = max(high, texel);
+            }
+        }
+        result += wy[y] * row;
+    }
+    // Limit cubic overshoot to the local range so an ink edge cannot acquire a bright rim.
+    result = clamp(result, low, high);
+    result.rgb = clamp(result.rgb, 0.f, result.a);
+    return result;
+}
+
+kernel void liquifyPixels(texture2d<float, access::write> dst [[texture(0)]],
+                          texture2d<float, access::write> field [[texture(1)]],
+                          texture2d<float, access::read> previous [[texture(2)]],
+                          texture2d<float, access::read> selection [[texture(3)]],
+                          constant Region &region [[buffer(0)]], constant uint4 &geometry [[buffer(1)]],
+                          constant float4 &settings [[buffer(2)]], constant int4 &maskMapping [[buffer(3)]],
+                          device const LiquifyTile *source [[buffer(4)]], constant float4 &dab [[buffer(5)]],
+                          uint2 tid [[thread_position_in_grid]]) {
+    if (any(tid >= region.area.zw)) return;
+    uint2 local = tid + region.area.xy;
+    int2 pixel = int2(local) + region.origin.xy;
+    float2 center = float2(pixel) + 0.5f, q = center;
+    int mode = int(settings.y);
+    float2 v = q - dab.xy;
+    float u = dot(v,v) * settings.x;
+    if (u < 1.f) {
+        float weight = (1.f-u)*(1.f-u)*(1.f+2.f*u);
+        if (mode == 0) {
+            q -= dab.zw * weight;
+        } else if (mode <= 2) {
+            q = dab.xy + v * exp((mode == 1 ? -1.f : 1.f) * dab.z * weight);
+        } else {
+            // Canvas y increases downward. Backtrace by the opposite visual angle.
+            float angle = (mode == 3 ? -1.5f : 1.5f) * dab.z * weight;
+            float c, s = sincos(angle, c);
+            q = dab.xy + float2(c*v.x-s*v.y, s*v.x+c*v.y);
+        }
+    }
+    bool displaced = any(q != center);
+    if (!displaced && !(geometry.w & 2u)) return;
+    q = clamp(q - 0.5f, float2(0), float2(geometry.xy) - 1.f);
+    if (settings.w != 0.f) {
+        float2 uv = q - float2(region.origin.zw);
+        int2 base = int2(floor(uv)), hi = int2(previous.get_width(), previous.get_height()) - 1;
+        uint2 lo = uint2(clamp(base, int2(0), hi)), up = uint2(clamp(base+1, int2(0), hi));
+        float2 a = mix(previous.read(lo).rg, previous.read(uint2(up.x,lo.y)).rg, fract(uv.x));
+        float2 b = mix(previous.read(uint2(lo.x,up.y)).rg, previous.read(up).rg, fract(uv.x));
+        q += mix(a, b, fract(uv.y));
+    }
+    if (displaced && (geometry.w & 1u)) field.write(float4(q-float2(pixel), 0, 0), local);
+    float coverage = selectedCoverage(selection, maskMapping, pixel);
+    if (coverage == 0.f) return;
+    float4 color = liquifyColor(source, q, geometry);
+    float4 base = liquifyTexel(source, pixel, geometry);
+    if (settings.z != 0.f)
+        color = color.a > 0.f ? float4(color.rgb * (base.a / color.a), base.a) : base;
+    color = mix(base, color, coverage);
+    dst.write(color, local);
+}
+
+
+kernel void compareLiquifyTile(texture2d<float, access::read> original [[texture(0)]],
+                               texture2d<float, access::read> current [[texture(1)]],
+                               device atomic_uint &changed [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= current.get_width() || p.y >= current.get_height()) return;
+    if (simd_any(any(original.read(p) != current.read(p))) && simd_is_first())
+        atomic_store_explicit(&changed, 1u, memory_order_relaxed);
+}

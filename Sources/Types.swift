@@ -158,7 +158,7 @@ enum Brush: Int, CaseIterable, Codable {
     var spacing: CGFloat { [0.10, 0.10, 0.12, 0.10, 0.105][rawValue] }
 }
 enum Tool: String, CaseIterable {
-    case brush, smudge, eraser, willow, bucket, gradient, picker, lasso, wand, move, transform, hand, zoom
+    case brush, smudge, eraser, willow, bucket, gradient, picker, lasso, wand, move, liquify, transform, hand, zoom
     static var railTools: [Tool] { allCases.filter { $0 != .gradient } }
     var isFillTool: Bool { self == .bucket || self == .gradient }
     var hasSelectionCommands: Bool { self == .lasso || self == .wand }
@@ -174,6 +174,7 @@ enum Tool: String, CaseIterable {
         case .lasso: return "套索"
         case .wand: return "魔棒"
         case .move: return "移动"
+        case .liquify: return "液化"
         case .transform: return "自由变换"
         case .hand: return "抓手"
         case .zoom: return "缩放"
@@ -191,6 +192,7 @@ enum Tool: String, CaseIterable {
         case .lasso: return "lasso"
         case .wand: return "wand.and.stars"
         case .move: return "arrow.up.and.down.and.arrow.left.and.right"
+        case .liquify: return "tornado"
         case .transform: return "crop.rotate"
         case .hand: return "hand.raised"
         case .zoom: return "magnifyingglass"
@@ -208,6 +210,7 @@ enum Tool: String, CaseIterable {
         case .lasso: return "lasso"
         case .wand: return "wand.and.stars"
         case .move: return "arrow.up.and.down.and.arrow.left.and.right"
+        case .liquify: return "tornado"
         case .transform: return "crop.rotate"
         case .hand: return "hand.raised.fill"
         case .zoom: return "magnifyingglass"
@@ -225,6 +228,7 @@ enum Tool: String, CaseIterable {
         case .lasso: return "L"
         case .wand: return "W"
         case .move: return "V"
+        case .liquify: return "Q"
         case .transform: return "⌘T"
         case .hand: return "H"
         case .zoom: return "Z"
