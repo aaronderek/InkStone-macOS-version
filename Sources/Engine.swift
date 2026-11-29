@@ -328,6 +328,7 @@ final class Engine {
         onState?()
     }
     func undo() {
+        if stroke?.liquify != nil { cancelLiquify(); return }
         if willow != nil { cancelWillow(); return }
         if floating != nil {
             cancelTransform()
@@ -348,6 +349,7 @@ final class Engine {
     }
     func redo() {
         guard floating == nil, let last = future.last else { return }
+        if stroke?.liquify != nil { cancelLiquify() }
         let anchor = snapshot
         do {
             let target = try last.restored(relativeTo: anchor, gpu: gpu)
