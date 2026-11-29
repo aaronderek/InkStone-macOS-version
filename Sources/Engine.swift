@@ -39,6 +39,7 @@ final class Stroke {
     private var dabIndex: UInt32 = 0
     private var previousBristleDab: V4?
     private var bristleTravel: Float = 0
+    var liquify: LiquifyStroke?
     var coverage: [TileKey: MTLTexture] = [:]
     var smudgeTiles: [TileKey: MTLTexture] = [:]
     var touched = Set<TileKey>()
@@ -217,6 +218,7 @@ final class Engine {
         lastGPUErrorNotice = nil
     }
     private func handleGPUCommandFailure(_ failure: GPUCommandFailure) {
+        if let owner = failure.strokeOwner, owner != stroke?.liquify?.id { return }
         lastGPUError = failure
         var rolledBack = false
         if let activeStroke = stroke {
@@ -384,6 +386,7 @@ final class Engine {
             if hadPrediction { onCanvas?() }
             return
         }
+        if let liquify = s.liquify { finishLiquifyTiles(s, liquify) }
         stroke = nil
         if !s.touched.isEmpty {
             doc.layers[s.id]!.contentID = UUID()
@@ -393,8 +396,12 @@ final class Engine {
         if hadPrediction { onCanvas?() }
     }
     func prepare(_ s: Stroke, _ key: TileKey, _ cb: MTLCommandBuffer) -> MTLTexture {
-        if !s.touched.insert(key).inserted { return doc.layers[s.id]![s.onMask, key]! }
-        let fresh = gpu.texture()
+        prepare(s, key, cb, allocating: { gpu.texture() })
+    }
+    func prepare(_ s: Stroke, _ key: TileKey, _ cb: MTLCommandBuffer, allocating allocate: () throws -> MTLTexture) rethrows -> MTLTexture {
+        if s.touched.contains(key) { return doc.layers[s.id]![s.onMask, key]! }
+        let fresh = try allocate()
+        s.touched.insert(key)
         let old = s.before.doc.layers[s.id]?[s.onMask, key]
         gpu.copy(old ?? gpu.empty, fresh, cb)
         doc.layers[s.id]![s.onMask, key] = fresh
@@ -947,6 +954,7 @@ final class Engine {
         applySelection(selection)
     }
     func applySelection(_ selection: PixelMask?) {
+        if stroke?.liquify != nil { endStroke() }
         let before = snapshot
         mask = selection
         record(before, "选区", cost: (before.mask?.residentBytes ?? 0), changesPixels: false)

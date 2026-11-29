@@ -12,6 +12,7 @@ struct GPUCommandFailure: LocalizedError {
     let label: String
     let status: MTLCommandBufferStatus
     let underlying: Error?
+    var strokeOwner: UUID? = nil
 
     var errorDescription: String? {
         let operation = label.isEmpty ? "图形命令" : label
@@ -93,7 +94,7 @@ final class GPU {
         var pipelines: [String: MTLComputePipelineState] = [:]
         for name in ["fillTex", "paint", "paintWillow", "smudge", "reduceSmudgeColor", "filterSmudgeColor", "loadSmudgeTile", "resolveSmudgeTile",
                      "applyLayerMask", "invertLayerMask", "pasteLayerMask", "composite", "bakeMergeBackdrop", "thumbnailGround", "thumbnailTile", "thumbnailResolve",
-                     "boundsK", "lift", "warp", "editSelection", "applyGradient"] {
+                     "boundsK", "lift", "warp", "liquifyPixels", "compareLiquifyTile", "editSelection", "applyGradient"] {
             guard let f = library.makeFunction(name: name) else { throw InkError("缺少着色器 " + name) }
             pipelines[name] = try dev.makeComputePipelineState(function: f)
         }
@@ -233,7 +234,7 @@ final class GPU {
         }
     }
 
-    func commit(_ cb: MTLCommandBuffer, label: String? = nil, completion: ((Bool) -> Void)? = nil) {
+    func commit(_ cb: MTLCommandBuffer, label: String? = nil, strokeOwner: UUID? = nil, completion: ((Bool) -> Void)? = nil) {
         if let label, cb.label == nil { cb.label = label }
         let injected = consumeInjectedFailure()
         cb.addCompletedHandler { [weak self] completed in
@@ -241,7 +242,8 @@ final class GPU {
                 completion?(injected == nil && completed.status != .error && completed.error == nil)
                 return
             }
-            if let failure = self.inspectCommandFailure(completed, injected: injected, label: label) {
+            if var failure = self.inspectCommandFailure(completed, injected: injected, label: label) {
+                failure.strokeOwner = strokeOwner
                 self.notifyCommandFailure(failure)
                 completion?(false)
             } else {

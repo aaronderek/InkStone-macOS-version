@@ -278,21 +278,9 @@ final class Workspace: Plane {
         let railBottomLimit = bottomY - 12
         let availH = max(200, railBottomLimit - railTopLimit)
         let railCount = Tool.railTools.count + 1
-        let btnH: CGFloat
-        let divGap: CGFloat
-        if availH < 476 {
-            btnH = 26
-            divGap = 5
-        } else if availH < 524 {
-            btnH = 28
-            divGap = 6
-        } else if availH < 562 {
-            btnH = 30
-            divGap = 7
-        } else {
-            btnH = 34
-            divGap = 9
-        }
+        // Fit both capsules above the bottom bar as the number of tool slots changes.
+        let divGap: CGFloat = availH >= 580 ? 9 : 6
+        let btnH = min(34, floor((availH - 62 - 3 * divGap) / CGFloat(railCount)) - 2)
         let btnStep: CGFloat = btnH + 2
         let topPad: CGFloat = 5
         let bottomPad: CGFloat = 5
@@ -718,6 +706,27 @@ final class Workspace: Plane {
                     s.clearSelection()
                 }, compact ? 30 : 82)
             }
+        } else if s.tool == .liquify {
+            let mode = NSPopUpButton(frame: .zero, pullsDown: false)
+            mode.controlSize = .small
+            mode.addItems(withTitles: LiquifyMode.allCases.map(\.title))
+            mode.setAccessibilityLabel("液化模式")
+            mode.target = self
+            mode.action = #selector(liquifyModeChanged(_:))
+            add(mode, 108, divider: true)
+            update {
+                mode.selectItem(at: s.liquifyMode.rawValue)
+                mode.toolTip = s.liquifyMode.hint
+            }
+            let size = metric("大小", min: Double(LiquifyStroke.sizes.lowerBound),
+                              max: Double(LiquifyStroke.sizes.upperBound), suffix: " px", log: true) {
+                s.liquifySize = $0
+                s.stage.input.needsDisplay = true
+            }
+            size.slider.setAccessibilityLabel("液化大小")
+            size.field.setAccessibilityLabel("液化大小数值")
+            size.slider.toolTip = "调整液化笔刷直径  [ / ]"
+            addMetric(size, compact ? 104 : 140) { s.liquifySize }
         } else if [.move, .transform].contains(s.tool) {
             let actions: [(String, String, () -> Void)] = [
                 (
@@ -741,6 +750,13 @@ final class Workspace: Plane {
             add(ActionButton("arrow.down.right.and.arrow.up.left", "适合窗口", tip: "适合窗口 ⌘0") { s.stage.fit() }, 92)
             add(ActionButton("viewfinder", "100%", tip: "原始尺寸 ⌘1") { s.stage.setPixelZoom(1) }, 70)
         }
+    }
+
+    @objc private func liquifyModeChanged(_ sender: NSPopUpButton) {
+        guard let mode = LiquifyMode(rawValue: sender.indexOfSelectedItem) else { return }
+        s.liquifyMode = mode
+        syncOptionValues()
+        s.window?.makeFirstResponder(s.stage.input)
     }
 
     @objc private func willowModeChanged(_ sender: NSSegmentedControl) {
@@ -1075,6 +1091,14 @@ final class Studio: NSObject, NSWindowDelegate {
     var paintingColors: (foreground: InkColor, background: InkColor)?
     private var maskColors = (foreground: InkColor(hex: 0), background: InkColor(hex: 0xffffff))
     var gradient = GradientSettings()
+    var liquifyMode: LiquifyMode {
+        get { workspaceState.liquifyMode ?? .push }
+        set { workspaceState.liquifyMode = newValue }
+    }
+    var liquifySize: CGFloat {
+        get { clamp(workspaceState.liquifySize ?? 180, LiquifyStroke.sizes.lowerBound, LiquifyStroke.sizes.upperBound) }
+        set { workspaceState.liquifySize = newValue }
+    }
     private(set) var willowMode = WillowMode.fill
     var willowOpacity: Float = 1
     private(set) var fillTool = Tool.bucket
@@ -1589,6 +1613,7 @@ final class Studio: NSObject, NSWindowDelegate {
                 return true
             }
             if event.keyCode == 53 {
+                if stage.input.cancelLiquifyContact() { return true }
                 if stage.input.cancelWillowContact() { return true }
                 if stage.input.cancelRotation() { return true }
                 if stage.input.cancelGradient() { return true }
@@ -1651,6 +1676,14 @@ final class Studio: NSObject, NSWindowDelegate {
             if leftBracket || rightBracket {
                 if tool == .willow { return true }
                 let sizeFactor: CGFloat = pow(2, 1.0 / 8)
+                if tool == .liquify {
+                    let sizes = LiquifyStroke.sizes
+                    liquifySize = clamp((rightBracket ? liquifySize * sizeFactor : liquifySize / sizeFactor).rounded(),
+                                        sizes.lowerBound, sizes.upperBound)
+                    root.updateOptions()
+                    stage.input.needsDisplay = true
+                    return true
+                }
                 let current = tool == .eraser ? eraser.size : settings.size
                 let size = clamp(rightBracket ? current * sizeFactor : current / sizeFactor, 1, 512)
                 if tool == .eraser {

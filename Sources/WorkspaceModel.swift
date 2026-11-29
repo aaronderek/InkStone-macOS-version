@@ -28,6 +28,8 @@ struct WorkspaceState: Codable {
     var currentBrush = BrushCatalog.defaultPreset.id
     var edits: [String: BrushRecipe] = [:]
     var eraser: EraserSettings?
+    var liquifySize: CGFloat?
+    var liquifyMode: LiquifyMode?
     var foreground = InkColor(hex: 0x364d56)
     var background = InkColor(hex: 0xffffff)
     var history: [InkColor] = []
