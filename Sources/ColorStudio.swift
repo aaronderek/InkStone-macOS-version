@@ -45,6 +45,9 @@ final class ColorWheelCanvas: NSView {
     }
     var saturation: Float = 0.37 { didSet { needsDisplay = true } }
     var brightness: Float = 0.34 { didSet { needsDisplay = true } }
+    var dimmedForTransparent = false {
+        didSet { if dimmedForTransparent != oldValue { needsDisplay = true } }
+    }
 
     var onColorChange: ((InkColor, Bool) -> Void)?
     var onColorCommit: (() -> Void)?
@@ -237,12 +240,13 @@ final class ColorWheelCanvas: NSView {
     }
 
     private func drawDualRing(at center: CGPoint, radius: CGFloat) {
+        let alpha: CGFloat = dimmedForTransparent ? 0.52 : 1.0
         let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
         let ring = NSBezierPath(ovalIn: rect)
-        NSColor.black.withAlphaComponent(0.88).setStroke()
+        NSColor.black.withAlphaComponent(0.88 * alpha).setStroke()
         ring.lineWidth = 3.0
         ring.stroke()
-        NSColor.white.setStroke()
+        NSColor.white.withAlphaComponent(alpha).setStroke()
         ring.lineWidth = 1.5
         ring.stroke()
     }
@@ -502,15 +506,18 @@ final class ColorChannelSlider: Plane, NSTextFieldDelegate {
 private final class ColorWellPairView: Plane {
     var foreground = InkColor(hex: 0x364d56) { didSet { needsDisplay = true } }
     var background = InkColor(hex: 0xffffff) { didSet { needsDisplay = true } }
+    var foregroundTransparent = false { didSet { needsDisplay = true } }
+    var backgroundTransparent = false { didSet { needsDisplay = true } }
     var onForegroundClick: (() -> Void)?
     var onBackgroundClick: (() -> Void)?
+    var onContextMenu: ((NSEvent, NSView) -> Void)?
 
     private var fgRect: CGRect { CGRect(x: 2, y: 2, width: 24, height: 24) }
     private var bgRect: CGRect { CGRect(x: 17, y: 17, width: 22, height: 22) }
 
     init() {
         super.init(.clear)
-        toolTip = "前景色 / 背景色（点击背景色交换，点击前景色打开系统调色板）"
+        toolTip = "点击前景色打开系统调色板 · 点击背景色交换 (X) · 右键设置透明色"
         setAccessibilityRole(.group)
         setAccessibilityLabel("前景色与背景色")
     }
@@ -518,14 +525,18 @@ private final class ColorWellPairView: Plane {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
-        drawWell(background, in: bgRect)
-        drawWell(foreground, in: fgRect)
+        drawWell(background, transparent: backgroundTransparent, activeTransparent: false, in: bgRect)
+        drawWell(foreground, transparent: foregroundTransparent, activeTransparent: foregroundTransparent, in: fgRect)
     }
 
-    private func drawWell(_ color: InkColor, in rect: CGRect) {
+    private func drawWell(_ color: InkColor, transparent: Bool, activeTransparent: Bool, in rect: CGRect) {
         let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
-        color.ns.setFill()
-        path.fill()
+        if transparent {
+            Theme.drawTransparencyCheckerboard(in: rect, clipPath: path, cellSize: 4.5, appearance: effectiveAppearance)
+        } else {
+            color.ns.setFill()
+            path.fill()
+        }
         NSColor.white.withAlphaComponent(0.65).setStroke()
         let inner = NSBezierPath(roundedRect: rect.insetBy(dx: 0.75, dy: 0.75), xRadius: 4.25, yRadius: 4.25)
         inner.lineWidth = 1
@@ -533,6 +544,12 @@ private final class ColorWellPairView: Plane {
         Theme.secondary.withAlphaComponent(0.68).setStroke()
         path.lineWidth = 1
         path.stroke()
+        if activeTransparent {
+            let accentRing = NSBezierPath(roundedRect: rect.insetBy(dx: -0.75, dy: -0.75), xRadius: 5.75, yRadius: 5.75)
+            Theme.accent.setStroke()
+            accentRing.lineWidth = 1.6
+            accentRing.stroke()
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -541,6 +558,158 @@ private final class ColorWellPairView: Plane {
             onForegroundClick?()
         } else if bgRect.contains(p) {
             onBackgroundClick?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let onContextMenu {
+            onContextMenu(event, self)
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
+}
+
+private final class ColorSwatchWellView: Plane {
+    var color = InkColor(hex: 0x364d56) { didSet { needsDisplay = true } }
+    var isTransparent = false { didSet { needsDisplay = true } }
+    var showActiveAccentRing = false { didSet { needsDisplay = true } }
+    var onClick: (() -> Void)?
+    var onRightClick: ((NSEvent, NSView) -> Void)?
+
+    init(tip: String, accessibilityLabel: String) {
+        super.init(.clear)
+        toolTip = tip
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(accessibilityLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 1, dy: 1)
+        guard rect.width > 2, rect.height > 2 else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+        if isTransparent {
+            Theme.drawTransparencyCheckerboard(in: rect, clipPath: path, cellSize: 5, appearance: effectiveAppearance)
+        } else {
+            color.ns.setFill()
+            path.fill()
+        }
+        let border = isDark ? NSColor.white.withAlphaComponent(0.28) : NSColor.black.withAlphaComponent(0.20)
+        border.setStroke()
+        path.lineWidth = 0.85
+        path.stroke()
+        if showActiveAccentRing && isTransparent {
+            let accent = NSBezierPath(roundedRect: rect.insetBy(dx: -0.5, dy: -0.5), xRadius: 5.5, yRadius: 5.5)
+            Theme.accent.setStroke()
+            accent.lineWidth = 1.6
+            accent.stroke()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let onRightClick {
+            onRightClick(event, self)
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
+}
+
+private final class TransparentSwatchButton: NSButton {
+    override var isFlipped: Bool { true }
+    var active = false {
+        didSet {
+            if active != oldValue {
+                setAccessibilityValue(active ? "已开启画笔擦除模式" : "未开启")
+                needsDisplay = true
+            }
+        }
+    }
+    private var hover = false
+    private var tracking: NSTrackingArea?
+    var onToggle: (() -> Void)?
+    var onOptionToggleBackground: (() -> Void)?
+    var onRightClick: ((NSEvent, NSView) -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        isBordered = false
+        setButtonType(.momentaryPushIn)
+        title = ""
+        toolTip = "透明色（将当前画笔作为橡皮使用） C · 右键或 ⌥ 点击设为背景色"
+        setAccessibilityLabel("透明色")
+        setAccessibilityValue("未开启")
+        focusRingType = .default
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        target = self
+        action = #selector(pressed)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+    override var acceptsFirstResponder: Bool { true }
+
+    @objc private func pressed() {
+        if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+            onOptionToggleBackground?()
+        } else {
+            onToggle?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let onRightClick {
+            onRightClick(event, self)
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        if let tracking { removeTrackingArea(tracking) }
+        tracking = NSTrackingArea(
+            rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(tracking!)
+        super.updateTrackingAreas()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hover = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hover = false
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if hover {
+            NSColor.labelColor.withAlphaComponent(isDark ? 0.12 : 0.07).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        }
+        let box = bounds.insetBy(dx: 4, dy: 3)
+        guard box.width > 4, box.height > 4 else { return }
+        let path = NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4)
+        Theme.drawTransparencyCheckerboard(in: box, clipPath: path, cellSize: 4, appearance: effectiveAppearance)
+        let border = isDark ? NSColor.white.withAlphaComponent(0.45) : NSColor.black.withAlphaComponent(0.32)
+        border.setStroke()
+        path.lineWidth = 0.85
+        path.stroke()
+        if active {
+            let ring = NSBezierPath(roundedRect: box.insetBy(dx: -1.25, dy: -1.25), xRadius: 5.25, yRadius: 5.25)
+            Theme.accent.setStroke()
+            ring.lineWidth = 1.8
+            ring.stroke()
         }
     }
 }
@@ -732,8 +901,9 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
 
     private let wheelCanvas = ColorWheelCanvas()
     private let wellPair = ColorWellPairView()
-    private let sliderPreviewWell = Plane()
-    private let sliderPreviewBgWell = Plane()
+    private let sliderPreviewWell = ColorSwatchWellView(tip: "当前前景色（点击打开系统调色板 · 右键设置透明色）", accessibilityLabel: "前景色")
+    private let sliderPreviewBgWell = ColorSwatchWellView(tip: "背景色（点击交换 X · 右键设为透明色）", accessibilityLabel: "背景色")
+    private let transparentButton = TransparentSwatchButton()
     private var swapButton: ActionButton!
     private var resetButton: BWResetButton!
 
@@ -869,18 +1039,38 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
             self.studio.swapColors()
             self.sync()
         }
+        wellPair.onContextMenu = { [weak self] event, view in
+            self?.showTransparentMenu(event: event, sourceView: view)
+        }
 
-        sliderPreviewWell.wantsLayer = true
-        sliderPreviewWell.layer?.cornerRadius = 5
-        sliderPreviewWell.layer?.borderWidth = 0.75
-        sliderPreviewWell.toolTip = "当前前景色（点击打开系统调色板）"
-        sliderPreviewWell.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(previewForegroundClicked)))
+        sliderPreviewWell.showActiveAccentRing = true
+        sliderPreviewWell.onClick = { [weak self] in self?.studio.colorPanel() }
+        sliderPreviewWell.onRightClick = { [weak self] event, view in
+            self?.showTransparentMenu(event: event, sourceView: view)
+        }
 
-        sliderPreviewBgWell.wantsLayer = true
-        sliderPreviewBgWell.layer?.cornerRadius = 5
-        sliderPreviewBgWell.layer?.borderWidth = 0.75
-        sliderPreviewBgWell.toolTip = "背景色（点击交换）"
-        sliderPreviewBgWell.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(previewBackgroundClicked)))
+        sliderPreviewBgWell.onClick = { [weak self] in
+            guard let self else { return }
+            self.studio.swapColors()
+            self.sync()
+        }
+        sliderPreviewBgWell.onRightClick = { [weak self] event, view in
+            self?.showTransparentMenu(event: event, sourceView: view)
+        }
+
+        transparentButton.onToggle = { [weak self] in
+            guard let self else { return }
+            self.studio.toggleTransparentInk()
+            self.sync()
+        }
+        transparentButton.onOptionToggleBackground = { [weak self] in
+            guard let self else { return }
+            self.studio.toggleBackgroundTransparent()
+            self.sync()
+        }
+        transparentButton.onRightClick = { [weak self] event, view in
+            self?.showTransparentMenu(event: event, sourceView: view)
+        }
 
         swapButton = ActionButton("arrow.triangle.2.circlepath", tip: "交换前景与背景色 (X)") { [weak self] in
             guard let self else { return }
@@ -897,6 +1087,7 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
         addSubview(wellPair)
         addSubview(sliderPreviewBgWell)
         addSubview(sliderPreviewWell)
+        addSubview(transparentButton)
         addSubview(swapButton)
         addSubview(resetButton)
     }
@@ -1052,6 +1243,7 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
         wellPair.isHidden = !isWheel
         sliderPreviewWell.isHidden = isWheel
         sliderPreviewBgWell.isHidden = isWheel
+        transparentButton.isHidden = false
         swapButton.isHidden = false
         resetButton.isHidden = false
 
@@ -1090,14 +1282,23 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
             lastSyncedColor = color
         }
 
+        let fgTransparent = studio.isTransparentForeground
+        let bgTransparent = studio.isTransparentBackground
         wellPair.foreground = color
         wellPair.background = studio.background
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            sliderPreviewWell.layer?.backgroundColor = color.ns.cgColor
-            sliderPreviewBgWell.layer?.backgroundColor = studio.background.ns.cgColor
-        }
+        wellPair.foregroundTransparent = fgTransparent
+        wellPair.backgroundTransparent = bgTransparent
+        sliderPreviewWell.color = color
+        sliderPreviewWell.isTransparent = fgTransparent
+        sliderPreviewBgWell.color = studio.background
+        sliderPreviewBgWell.isTransparent = bgTransparent
+        transparentButton.active = fgTransparent
+        wheelCanvas.dimmedForTransparent = fgTransparent
+        addSwatchButton.isEnabled = !fgTransparent
+        addSwatchButton.toolTip = fgTransparent ? "透明色无需保存到色板" : "保存当前前景色到自定色板"
         if hexField.currentEditor() == nil {
-            hexField.stringValue = color.hex
+            hexField.stringValue = fgTransparent ? "透明" : color.hex
+            hexField.textColor = fgTransparent ? Theme.secondary : Theme.text
         }
 
         refreshControls()
@@ -1146,12 +1347,21 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
             return
         }
 
+        let fgTransparent = studio.isTransparentForeground
+        let bgTransparent = studio.isTransparentBackground
         wellPair.foreground = color
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            sliderPreviewWell.layer?.backgroundColor = color.ns.cgColor
-        }
+        wellPair.foregroundTransparent = fgTransparent
+        wellPair.backgroundTransparent = bgTransparent
+        sliderPreviewWell.color = color
+        sliderPreviewWell.isTransparent = fgTransparent
+        sliderPreviewBgWell.isTransparent = bgTransparent
+        transparentButton.active = fgTransparent
+        wheelCanvas.dimmedForTransparent = fgTransparent
+        addSwatchButton.isEnabled = !fgTransparent
+        addSwatchButton.toolTip = fgTransparent ? "透明色无需保存到色板" : "保存当前前景色到自定色板"
         if hexField.currentEditor() == nil {
-            hexField.stringValue = color.hex
+            hexField.stringValue = fgTransparent ? "透明" : color.hex
+            hexField.textColor = fgTransparent ? Theme.secondary : Theme.text
         }
         refreshControls()
         refreshSwatchSelection()
@@ -1275,11 +1485,12 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
 
     private func refreshSwatchSelection() {
         let current = studio.settings.color
+        let fgTransparent = studio.isTransparentForeground
         for chip in swatchButtons {
-            chip.selectedChip = chip.color == current
+            chip.selectedChip = !fgTransparent && chip.color == current
         }
         for chip in historyChips where !chip.isHidden {
-            chip.selectedChip = chip.color == current
+            chip.selectedChip = !fgTransparent && chip.color == current
         }
     }
 
@@ -1349,17 +1560,31 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
     }
 
     @objc private func resetDefaultColors() {
-        studio.background = InkColor(hex: 0xffffff)
-        selectColorAndSync(InkColor(hex: 0x000000))
-    }
-
-    @objc private func previewForegroundClicked() {
-        studio.colorPanel()
-    }
-
-    @objc private func previewBackgroundClicked() {
-        studio.swapColors()
+        studio.resetDefaultColors()
         sync()
+    }
+
+    private func showTransparentMenu(event: NSEvent, sourceView: NSView) {
+        let menu = NSMenu()
+        let toggleFG = studio.item(menu, "透明色（画笔橡皮模式）    C") { [weak self] in
+            self?.studio.toggleTransparentInk()
+            self?.sync()
+        }
+        toggleFG.state = studio.isTransparentForeground ? .on : .off
+        let toggleBG = studio.item(menu, "将背景色设为透明") { [weak self] in
+            self?.studio.toggleBackgroundTransparent()
+            self?.sync()
+        }
+        toggleBG.state = studio.isTransparentBackground ? .on : .off
+        menu.addItem(.separator())
+        studio.item(menu, "交换前景与背景色    X") { [weak self] in
+            self?.studio.swapColors()
+            self?.sync()
+        }
+        studio.item(menu, "恢复默认黑白色    D") { [weak self] in
+            self?.resetDefaultColors()
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: sourceView)
     }
 
     @objc private func hexEntered() {
@@ -1377,7 +1602,9 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
         if let parsed = InkColor(hexString: hexField.stringValue) {
             selectColorAndSync(parsed)
         } else {
-            hexField.stringValue = studio.settings.color.hex
+            let fgTransparent = studio.isTransparentForeground
+            hexField.stringValue = fgTransparent ? "透明" : studio.settings.color.hex
+            hexField.textColor = fgTransparent ? Theme.secondary : Theme.text
         }
     }
 
@@ -1405,13 +1632,11 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
                     ? NSColor(calibratedWhite: 0.30, alpha: 0.92)
                     : NSColor.white
             }
-            let wellBorder = (isDark ? NSColor.white.withAlphaComponent(0.28) : NSColor.black.withAlphaComponent(0.20)).cgColor
             hexCapsule.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
             hexCapsule.layer?.borderColor = Theme.line.cgColor
-            sliderPreviewWell.layer?.backgroundColor = studio.settings.color.ns.cgColor
-            sliderPreviewWell.layer?.borderColor = wellBorder
-            sliderPreviewBgWell.layer?.backgroundColor = studio.background.ns.cgColor
-            sliderPreviewBgWell.layer?.borderColor = wellBorder
+            sliderPreviewWell.needsDisplay = true
+            sliderPreviewBgWell.needsDisplay = true
+            transparentButton.needsDisplay = true
             gamutBadge.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.12).cgColor
             gamutBadge.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.32).cgColor
         }
@@ -1446,16 +1671,19 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
                                        width: wheelSide, height: wheelSide)
             hexCapsule.frame = CGRect(x: pad, y: y, width: hexWidth, height: 22)
             wellPair.frame = CGRect(x: w - pad - 42, y: y, width: 42, height: 42)
+            transparentButton.frame = CGRect(x: w - pad - 28, y: y + 46, width: 28, height: 24)
             swapButton.frame = CGRect(x: pad, y: y + bandHeight - 27, width: 28, height: 26)
             resetButton.frame = CGRect(x: w - pad - 28, y: y + bandHeight - 27, width: 28, height: 26)
             y += bandHeight + 8
 
         case .rgb, .hsl, .lab:
-            let bgW: CGFloat = 28
-            let fgW = max(48, innerW - bgW - 68)
+            let bgW: CGFloat = 26
+            let transW: CGFloat = 26
+            let fgW = max(44, innerW - bgW - transW - 72)
             sliderPreviewWell.frame = CGRect(x: pad, y: y + 2, width: fgW, height: 24)
             sliderPreviewBgWell.frame = CGRect(x: pad + fgW + 4, y: y + 2, width: bgW, height: 24)
-            swapButton.frame = CGRect(x: w - pad - 58, y: y, width: 28, height: 28)
+            transparentButton.frame = CGRect(x: pad + fgW + 4 + bgW + 4, y: y + 2, width: transW, height: 24)
+            swapButton.frame = CGRect(x: w - pad - 56, y: y, width: 26, height: 28)
             resetButton.frame = CGRect(x: w - pad - 28, y: y + 2, width: 26, height: 24)
             y += 34
 

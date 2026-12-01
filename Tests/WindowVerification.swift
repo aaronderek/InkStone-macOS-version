@@ -183,12 +183,18 @@ func verifyToolInspector(_ gpu: GPU) throws {
     guard showsColors(), inspector.tabControl.label(forSegment: 1) == "笔刷设置"
     else { throw InkError("画笔应默认显示颜色，并保留笔刷页") }
 
-    for tool: Tool in [.bucket, .picker, .eraser, .lasso, .move, .transform, .hand, .zoom] {
+    for tool: Tool in [.bucket, .picker, .lasso, .move, .transform, .hand, .zoom] {
         studio.use(tool)
         guard showsColors(), inspector.tabControl.segmentCount == 1, inspector.tabControl.isHidden,
               !studio.root.optionItems.isEmpty
         else { throw InkError("\(tool.title) 应保留颜色和图层，底栏承载快捷操作") }
     }
+    studio.use(.eraser)
+    guard showsColors(), inspector.tabControl.segmentCount == 3,
+          inspector.tabControl.label(forSegment: 1) == "笔刷设置",
+          inspector.tabControl.label(forSegment: 2) == "笔迹优化",
+          !studio.root.optionItems.isEmpty
+    else { throw InkError("橡皮擦应默认保留颜色，并支持完整的笔刷设置与笔迹优化") }
 
     let detailedTools: [(Tool, String, [String])] = [
         (.smudge, "涂抹", ["笔尖", "不透明度", "融合"]),

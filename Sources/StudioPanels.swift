@@ -219,7 +219,7 @@ final class StudioPanels: NSObject, NSWindowDelegate {
         panel.orderOut(nil)
         panel.contentView = nil
         studio.setInspectorShown(true)
-        if (kind == .parameters || kind == .strokeOptimization) && studio.tool != .brush { studio.use(.brush) }
+        if (kind == .parameters || kind == .strokeOptimization) && !studio.tool.isBrushStroke { studio.use(.brush) }
         switch kind {
         case .color: studio.inspector.selectTab(0)
         case .parameters: studio.inspector.selectTab(1)

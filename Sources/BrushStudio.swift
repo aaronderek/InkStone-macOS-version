@@ -567,7 +567,7 @@ final class BrushParametersView: Plane {
 
     private func mutate(_ edit: (inout BrushProfile) -> Void) {
         guard !syncing else { return }
-        if studio.tool != .brush { studio.use(.brush) }
+        if !studio.tool.isBrushStroke { studio.use(.brush) }
         let original = studio.settings.profile
         var p = original
         edit(&p)
@@ -579,7 +579,7 @@ final class BrushParametersView: Plane {
     func sync() {
         syncing = true
         defer { syncing = false }
-        let p = studio.settings.profile
+        let p = studio.activeBrushRecipe.profile
         tipSegment.selectedSegment = p.tipShape.rawValue
         dial.tipShape = p.tipShape
         dial.roundness = p.roundness
@@ -589,7 +589,7 @@ final class BrushParametersView: Plane {
         roundnessSlider.show(p.roundness * 100)
         angleSlider.show(p.angle)
         followCheck.state = p.followDirection ? .on : .off
-        if !p.followDirection || studio.tool != .brush { dial.liveDirection = nil }
+        if !p.followDirection || !studio.tool.isBrushStroke { dial.liveDirection = nil }
 
         hardnessSlider.show(p.hardness * 100)
         spacingSlider.show(p.spacing * 100)
@@ -748,7 +748,7 @@ final class StrokeOptimizationView: Plane {
 
     private func mutate(_ edit: (inout BrushProfile) -> Void) {
         guard !syncing else { return }
-        if studio.tool != .brush { studio.use(.brush) }
+        if !studio.tool.isBrushStroke { studio.use(.brush) }
         let original = studio.settings.profile
         var p = original
         edit(&p)
@@ -760,8 +760,8 @@ final class StrokeOptimizationView: Plane {
     func sync() {
         syncing = true
         defer { syncing = false }
-        presetName.stringValue = studio.selectedPreset.title
-        let p = studio.currentBrushRecipe.profile
+        presetName.stringValue = (studio.tool == .eraser ? "橡皮 · " : "") + studio.activeBrushPreset.title
+        let p = studio.activeBrushRecipe.profile
 
         let smoothingOn = p.smoothingEnabled
         smoothingCheck.state = smoothingOn ? .on : .off

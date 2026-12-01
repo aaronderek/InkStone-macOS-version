@@ -263,9 +263,9 @@ func verifyPanelWorkspace(_ gpu: GPU) throws {
     try eraserToggle("压感控制大小", in: studio).performClick(nil)
     try eraserToggle("压感控制不透明度", in: studio).performClick(nil)
     let expectedEraser = EraserSettings(size: 105, opacity: 1, hardness: 0.35,
-                                       pressureSizeEnabled: false, pressureOpacityEnabled: true)
+                                       pressureSizeEnabled: false, pressureOpacityEnabled: true).recipe
     studio.use(.brush)
-    guard studio.currentBrushRecipe == changed, studio.eraser == expectedEraser
+    guard studio.currentBrushRecipe == changed, studio.currentEraserRecipe == expectedEraser
     else { throw InkError("笔刷配方与橡皮擦参数应分别保留") }
     studio.use(.eraser)
     guard try eraserMetric("不透明度", in: studio).value == 100
@@ -290,12 +290,12 @@ func verifyPanelWorkspace(_ gpu: GPU) throws {
     let blank = try projects.createProject(title: "新画布", painting: .blank(96, 128), gpu: gpu)
     reopened.library = projects
     reopened.use(.eraser)
-    guard reopened.eraser == expectedEraser, try eraserMetric("不透明度", in: reopened).value == 100,
+    guard reopened.currentEraserRecipe == expectedEraser, try eraserMetric("不透明度", in: reopened).value == 100,
           try eraserMetric("硬度", in: reopened).value.rounded() == 35,
           try !eraserToggle("压感控制大小", in: reopened).chosen, try eraserToggle("压感控制不透明度", in: reopened).chosen
     else { throw InkError("重开工作区未恢复橡皮擦的数值和压感开关") }
     reopened.openLibraryProject(blank)
-    guard reopened.currentBrushRecipe == changed, reopened.eraser == expectedEraser, reopened.engine.doc.width == 96,
+    guard reopened.currentBrushRecipe == changed, reopened.currentEraserRecipe == expectedEraser, reopened.engine.doc.width == 96,
           reopened.engine.doc.layers[reopened.engine.doc.active]?.tiles.isEmpty == true,
           !reopened.inspectorShown, reopened.panels.windows[.color]?.isVisible == true
     else { throw InkError("新画布未继承画笔工作区，或混入了旧画布的像素") }

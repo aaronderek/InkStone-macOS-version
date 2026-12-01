@@ -198,8 +198,20 @@ extension Studio {
                 self.inspector.library.focusSearch()
             }
         }
-        item(edit, "用前景色填充") { self.engine.editPixels(fill: self.settings.color) }
-        item(edit, "用背景色填充") { self.engine.editPixels(fill: self.background) }
+        item(edit, "用前景色填充") {
+            if self.isTransparentForeground {
+                self.engine.clearPixels()
+            } else {
+                self.engine.editPixels(fill: self.settings.color)
+            }
+        }
+        item(edit, "用背景色填充") {
+            if self.isTransparentBackground {
+                self.engine.clearPixels()
+            } else {
+                self.engine.editPixels(fill: self.background)
+            }
+        }
         item(edit, "清除选中像素") { self.engine.clearPixels() }
         edit.addItem(.separator())
         item(edit, "自由变换", "t") { self.use(.transform) }
@@ -222,6 +234,7 @@ extension Studio {
         let tools = NSMenu(title: "工具")
         for t in Tool.allCases { item(tools, t.title + "    " + t.key) { self.use(t) } }
         item(tools, "切换柳叶铺色与擦除    ⇧K") { self.setWillowMode(self.willowMode == .fill ? .erase : .fill) }
+        let eyedropperCurrentLayerItem = item(tools, "吸管仅取样当前图层    ⇧I") { self.toggleEyedropperSampleSource() }
         tools.addItem(.separator())
 
         item(tools, "打开笔刷库", "b", [.command, .shift]) { self.showBrushLibrary() }
@@ -230,18 +243,19 @@ extension Studio {
             self.inspector.library.importExternalBrushes()
         }
         item(tools, "显示笔刷参数", "b", [.command, .option]) { self.showBrushParameters() }
+        item(tools, "橡皮同步当前画笔") { self.syncEraserToCurrentBrush() }
         let pSizeItem = item(tools, "切换笔压控制大小") {
-            if self.tool != .brush { self.use(.brush) }
+            if !self.tool.isBrushStroke { self.use(.brush) }
             self.settings.profile.pressureSizeEnabled.toggle()
             self.syncBrushUI()
         }
         let pOpacityItem = item(tools, "切换笔压控制不透明度") {
-            if self.tool != .brush { self.use(.brush) }
+            if !self.tool.isBrushStroke { self.use(.brush) }
             self.settings.profile.pressureOpacityEnabled.toggle()
             self.syncBrushUI()
         }
         let pFlowItem = item(tools, "切换笔压控制流量") {
-            if self.tool != .brush { self.use(.brush) }
+            if !self.tool.isBrushStroke { self.use(.brush) }
             self.settings.profile.pressureFlowEnabled.toggle()
             self.syncBrushUI()
         }
@@ -263,7 +277,10 @@ extension Studio {
         tools.addItem(cmItem)
 
         item(tools, "前景色…") { self.colorPanel() }
-        item(tools, "交换前景和背景色") { self.swapColors() }
+        let transparentFGItem = item(tools, "透明色（画笔橡皮模式）    C") { self.toggleTransparentInk() }
+        let transparentBGItem = item(tools, "将背景色设为透明") { self.toggleBackgroundTransparent() }
+        item(tools, "交换前景和背景色    X") { self.swapColors() }
+        item(tools, "恢复默认黑白色    D") { self.resetDefaultColors() }
         let pigmentItem = item(tools, "切换颜料混色") {
             self.settings.pigment.toggle()
             self.root.updateOptions()
@@ -274,6 +291,9 @@ extension Studio {
         }
         let toolsDelegate = MenuStateDelegate { [weak self] in
             guard let self else { return }
+            eyedropperCurrentLayerItem.state = self.eyedropperSampleSource == .currentLayer ? .on : .off
+            transparentFGItem.state = self.isTransparentForeground ? .on : .off
+            transparentBGItem.state = self.isTransparentBackground ? .on : .off
             pSizeItem.state = self.settings.profile.pressureSizeEnabled ? .on : .off
             pOpacityItem.state = self.settings.profile.pressureOpacityEnabled ? .on : .off
             pFlowItem.state = self.settings.profile.pressureFlowEnabled ? .on : .off
@@ -352,7 +372,7 @@ extension Studio {
             let a = NSAlert()
             a.messageText = "画室快捷键"
             a.informativeText =
-                "B 画笔    E 橡皮    S 涂抹    I 吸管    G 油漆桶或渐变\nShift+G 切换填充工具    L 套索    W 魔棒    V 移动    ⌘T 自由变换\n[  ] 调整笔尖    1–9 / 0 不透明度\n按住 ⌥ 临时取色    X 交换颜色    D 黑白色\n空格 抓手    按住 R 拖动 旋转画布    Z 缩放    ⌘0 适合窗口\nF / ⇧F 水平/垂直翻转视图    , / . 旋转 ±15°    \\ 重置视图\n⌃ / ⌘ 点击缩略图 载入图层像素\n⇧ 加选    ⌥ 减选    ⇧⌥ 相交    ⌘D 取消选择\n魔棒拖动左右调节容差\n变换时 ⌥ 拖边手柄斜切，⇧ 约束比例或角度    ↩ 应用    Esc 取消\n⌘Z 撤销    ⇧⌘Z 重做    ⌘S 保存"
+                "B 画笔    E 橡皮    S 涂抹    I 吸管    ⇧I 切换吸管图层    G 油漆桶或渐变\nShift+G 切换填充工具    L 套索    W 魔棒    V 移动    ⌘T 自由变换\n[  ] 调整笔尖    1–9 / 0 不透明度\n按住 ⌥ 临时取色    C 透明色擦除    X 交换颜色    D 黑白色\n空格 抓手    按住 R 拖动 旋转画布    Z 缩放    ⌘0 适合窗口\nF / ⇧F 水平/垂直翻转视图    , / . 旋转 ±15°    \\ 重置视图\n⌃ / ⌘ 点击缩略图 载入图层像素\n⇧ 加选    ⌥ 减选    ⇧⌥ 相交    ⌘D 取消选择\n魔棒拖动左右调节容差\n变换时 ⌥ 拖边手柄斜切，⇧ 约束比例或角度    ↩ 应用    Esc 取消\n⌘Z 撤销    ⇧⌘Z 重做    ⌘S 保存"
             a.runModal()
         }
         attach(help)

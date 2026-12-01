@@ -27,7 +27,13 @@ enum StudioPanel: String, Codable, CaseIterable {
 struct WorkspaceState: Codable {
     var currentBrush = BrushCatalog.defaultPreset.id
     var edits: [String: BrushRecipe] = [:]
+    // Legacy v1.1.x eraser parameters, retained for one-time migration into currentEraserBrush / eraserEdits.
     var eraser: EraserSettings?
+    var currentEraserBrush: String?
+    var eraserEdits: [String: BrushRecipe]?
+    var transparentSlot: TransparentSlot?
+    var swappedFromTransparentBG: Bool?
+    var eyedropperSampleSource: EyedropperSampleSource?
     var liquifySize: CGFloat?
     var liquifyMode: LiquifyMode?
     var foreground = InkColor(hex: 0x364d56)

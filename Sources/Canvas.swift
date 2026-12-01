@@ -924,6 +924,7 @@ final class CanvasInput: NSView {
     private var predictionNeedsSync = false
     private var oldCoalescing = true
     private var press = CGPoint.zero, panStart = CGPoint.zero, hover: CGPoint?, previousColor: InkColor?
+    private var previousWasTransparent = false, sampledColor: InkColor?, pickDidSample = false
     private var hoverTilt = V2.zero
     private var canvasCursor: NSCursor?
     private var rotateStartScreen: CGFloat = 0, rotateStartAngle: CGFloat?
@@ -1104,7 +1105,7 @@ final class CanvasInput: NSView {
     }
 
     private func trackPenHover(_ e: NSEvent) {
-        guard gesture == .idle, studio.tool == .brush, canTrackPointer,
+        guard gesture == .idle, studio.tool.isBrushStroke, canTrackPointer,
             let window, e.window == nil || e.window === window
         else { return }
         let point = position(e)
@@ -1123,7 +1124,7 @@ final class CanvasInput: NSView {
     private func syncLiveTip() {
         let settings = sampler?.settings ?? studio.settings
         let tool = sampler?.tool ?? studio.tool
-        let direction = tool == .brush && settings.profile.followDirection
+        let direction = tool.isBrushStroke && settings.profile.followDirection
             ? settings.profile.tiltDirection(hoverTilt, for: settings.brush) ?? sampler?.lastAngle
             : nil
         studio.inspector.brushParamsView.showLiveTipDirection(direction)
@@ -1228,6 +1229,12 @@ final class CanvasInput: NSView {
             gesture = .pick
             updatePointer()
             previousColor = studio.settings.color
+            previousWasTransparent = studio.isTransparentForeground
+            sampledColor = nil
+            pickDidSample = false
+            if !engine.doc.editingMask && studio.eyedropperSampleSource == .currentLayer && !engine.doc.isVisible(engine.doc.active) {
+                studio.note("当前图层已隐藏")
+            }
             pick(p)
             return
         }
@@ -1253,8 +1260,9 @@ final class CanvasInput: NSView {
         }
         if tool == .willow {
             let eraserEnd = isTabletPoint(e) && eraserDevices.contains(Int(e.deviceID))
+            let effectiveMode: WillowMode = (eraserEnd || studio.isTransparentForeground) ? .erase : studio.willowMode
             if engine.beginWillow(at: p, zoom: stage.zoom, color: studio.settings.color,
-                                  opacity: studio.willowOpacity, mode: eraserEnd ? .erase : studio.willowMode,
+                                  opacity: studio.willowOpacity, mode: effectiveMode,
                                   pigment: studio.settings.pigment) {
                 gesture = .willow
                 oldCoalescing = NSEvent.isMouseCoalescingEnabled
@@ -1293,8 +1301,9 @@ final class CanvasInput: NSView {
         }
         let tablet = isTabletPoint(e)
         let t = (tablet && eraserDevices.contains(Int(e.deviceID))) ? Tool.eraser : tool
+        let isErasing = t == .eraser || (t == .brush && studio.isTransparentForeground)
         let settings = studio.strokeSettings(for: t)
-        guard engine.beginStroke(settings, t) else { return }
+        guard engine.beginStroke(settings, t, erasing: isErasing) else { return }
         gesture = .paint
         sampler = StrokeSampler(settings, t, viewScale: stage.zoom)
         predictionNeedsSync = false
@@ -1433,7 +1442,7 @@ final class CanvasInput: NSView {
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
-        if sampler?.tool == .brush, sampler?.settings.brush == .air, let sample = lastSample {
+        if sampler?.tool.isBrushStroke == true, sampler?.settings.brush == .air, let sample = lastSample {
             if !airHolding {
                 if now - lastMoveTime >= 0.10 {
                     airHolding = true
@@ -1548,6 +1557,9 @@ final class CanvasInput: NSView {
         zoomDidDrag = false
         path = []
         previousColor = nil
+        previousWasTransparent = false
+        sampledColor = nil
+        pickDidSample = false
         clearLiveTip()
         updatePointer()
     }
@@ -1571,7 +1583,14 @@ final class CanvasInput: NSView {
     }
 
     private func pick(_ p: CGPoint) {
-        if let color = engine.doc.editingMask ? engine.sampleLayerMask(p) : engine.sample(p) { studio.setColor(color, remember: false) }
+        let color = engine.doc.editingMask
+            ? engine.sampleLayerMask(p)
+            : engine.sample(p, source: studio.eyedropperSampleSource)
+        sampledColor = color
+        if let color {
+            pickDidSample = true
+            studio.setColor(color, remember: false)
+        }
         needsDisplay = true
     }
 
@@ -1704,8 +1723,11 @@ final class CanvasInput: NSView {
             studio.lasso(polygon, op: maskOp)
         case .pick:
             pick(p)
-            studio.rememberColor()
+            if pickDidSample { studio.rememberColor() }
             previousColor = nil
+            previousWasTransparent = false
+            sampledColor = nil
+            pickDidSample = false
         case .transform:
             if studio.tool == .move { engine.applyTransform() }
         case .rotate:
@@ -1982,27 +2004,59 @@ final class CanvasInput: NSView {
         if gesture == .pick, let prior = previousColor {
             let c = CGPoint(x: p.x, y: p.y - 31)
             let r = CGRect(x: c.x - 18, y: c.y - 18, width: 36, height: 36)
+            let leftHalf = CGRect(x: r.minX, y: r.minY, width: 18, height: 36)
+            let rightHalf = CGRect(x: c.x, y: r.minY, width: 18, height: 36)
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(ovalIn: r).addClip()
-            prior.ns.setFill()
-            r.fill()
-            studio.settings.color.ns.setFill()
-            CGRect(x: c.x, y: r.minY, width: 18, height: 36).fill()
+            if previousWasTransparent {
+                Theme.drawTransparencyCheckerboard(in: leftHalf, cellSize: 4, appearance: effectiveAppearance)
+            } else {
+                prior.ns.setFill()
+                leftHalf.fill()
+            }
+            if let live = sampledColor {
+                live.ns.setFill()
+                rightHalf.fill()
+            } else {
+                Theme.drawTransparencyCheckerboard(in: rightHalf, cellSize: 4, appearance: effectiveAppearance)
+            }
             NSGraphicsContext.restoreGraphicsState()
+            let outerRing = NSBezierPath(ovalIn: r.insetBy(dx: -0.75, dy: -0.75))
+            NSColor.black.withAlphaComponent(0.35).setStroke()
+            outerRing.lineWidth = 1
+            outerRing.stroke()
             let ring = NSBezierPath(ovalIn: r)
             NSColor.white.setStroke()
             ring.lineWidth = 2
             ring.stroke()
+            if engine.doc.editingMask || studio.eyedropperSampleSource == .currentLayer {
+                let badgeText = engine.doc.editingMask ? "蒙版" : "当前图层"
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold),
+                    .foregroundColor: NSColor.white,
+                ]
+                let textSize = (badgeText as NSString).size(withAttributes: attrs)
+                let pillW = ceil(textSize.width) + 10
+                let pillH: CGFloat = 15
+                let pillRect = CGRect(x: round(c.x - pillW * 0.5), y: round(r.maxY + 4), width: pillW, height: pillH)
+                NSColor.black.withAlphaComponent(0.72).setFill()
+                NSBezierPath(roundedRect: pillRect, xRadius: pillH * 0.5, yRadius: pillH * 0.5).fill()
+                (badgeText as NSString).draw(
+                    at: CGPoint(x: pillRect.minX + 5, y: pillRect.minY + (pillH - textSize.height) * 0.5),
+                    withAttributes: attrs
+                )
+            }
         } else if showsTip(at: p) {
             let tool = sampler?.tool ?? studio.tool
             let settings = sampler?.settings ?? studio.strokeSettings(for: tool)
             let liquifyDiameter = engine.stroke?.liquify.map { 2 * $0.radius } ?? studio.liquifySize
             let diameter = tool == .liquify ? liquifyDiameter : settings.size
             let radius = diameter * stage.zoom / 2
+            let isErasing = tool == .eraser || (tool == .brush && studio.isTransparentForeground)
             let tipPath: NSBezierPath
-            if tool == .brush || tool == .eraser {
+            if tool.isBrushStroke {
                 let prof = settings.strokeProfile(for: tool)
-                let brush = tool == .eraser ? .hard : settings.brush
+                let brush = settings.brush
                 let scale = prof.tipScale(for: brush, pressure: lastSample?.pressure ?? 1, tilt: hoverTilt)
                 let rx = max(2, radius * CGFloat(scale.width))
                 let ry = max(1.5, rx * CGFloat(scale.aspect))
@@ -2031,12 +2085,20 @@ final class CanvasInput: NSView {
                 let rx = max(2, radius)
                 tipPath = NSBezierPath(ovalIn: CGRect(x: p.x - rx, y: p.y - rx, width: rx * 2, height: rx * 2))
             }
+            if isErasing && radius >= 6 {
+                tipPath.setLineDash([5, 3], count: 2, phase: 0)
+            }
             NSColor.black.withAlphaComponent(0.57).setStroke()
             tipPath.lineWidth = 2
             tipPath.stroke()
             NSColor.white.withAlphaComponent(0.92).setStroke()
             tipPath.lineWidth = 0.85
             tipPath.stroke()
+            if isErasing && radius < 6 {
+                let dot = NSBezierPath(ovalIn: CGRect(x: p.x - 1.5, y: p.y - 1.5, width: 3, height: 3))
+                Theme.accent.setFill()
+                dot.fill()
+            }
         }
     }
 }

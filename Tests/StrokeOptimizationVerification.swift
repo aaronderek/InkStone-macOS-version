@@ -390,7 +390,7 @@ func verifyStrokeOptimization(_ gpu: GPU) throws {
         throw InkError("取消/恢复快照后应立即清除预测尾迹")
     }
 
-    // 6. Disabled tools (eraser, smudge, willow) keep raw trajectories.
+    // 6. Disabled tools (smudge, willow) keep raw trajectories, while brush-library eraser supports smoothing & prediction.
     let rawJitterSamples: [Sample] = (0..<24).map { i in
         let dx: Double = (i % 2 == 0) ? 0.0 : 2.5
         let dy: Double = (i % 2 == 0) ? -2.0 : 2.0
@@ -398,13 +398,10 @@ func verifyStrokeOptimization(_ gpu: GPU) throws {
         let y: Double = 30.0 + dy
         return Sample(point: CGPoint(x: x, y: y), pressure: 0.8, tilt: .zero, time: Double(i) * 0.008)
     }
-    for tool in [Tool.eraser, Tool.smudge] {
-        var optSettings = makeStrokeOptSettings(brush: .hard, size: 14, smoothing: 0.9, predictionMs: 24)
-        optSettings.eraserProfile.smoothing = 0.9
-        optSettings.eraserProfile.predictionMs = 24
-        var rawSettings = makeStrokeOptSettings(brush: .hard, size: 14, smoothing: 0, predictionMs: 0)
-        rawSettings.eraserProfile.smoothing = 0
-        rawSettings.eraserProfile.predictionMs = 0
+    do {
+        let tool = Tool.smudge
+        let optSettings = makeStrokeOptSettings(brush: .hard, size: 14, smoothing: 0.9, predictionMs: 24)
+        let rawSettings = makeStrokeOptSettings(brush: .hard, size: 14, smoothing: 0, predictionMs: 0)
 
         var optSampler = StrokeSampler(optSettings, tool, viewScale: 1)
         var rawSampler = StrokeSampler(rawSettings, tool, viewScale: 1)
@@ -425,10 +422,35 @@ func verifyStrokeOptimization(_ gpu: GPU) throws {
             throw InkError("\(tool.title) 应维持原始轨迹，不受画笔平滑与预测影响")
         }
     }
-    // EraserSettings also keeps smoothing & prediction off when applied.
+    // Eraser supports stroke smoothing and erase-safe display prediction.
+    do {
+        let eraserOpt = makeStrokeOptSettings(brush: .hard, size: 14, smoothing: 0.85, predictionMs: 16)
+        let eraserRaw = makeStrokeOptSettings(brush: .hard, size: 14, smoothing: 0, predictionMs: 0)
+        var optSampler = StrokeSampler(eraserOpt, .eraser, viewScale: 1)
+        var rawSampler = StrokeSampler(eraserRaw, .eraser, viewScale: 1)
+        var optDabs: [Dab] = []
+        var rawDabs: [Dab] = []
+        for s in rawJitterSamples {
+            optDabs.append(contentsOf: optSampler.input(s))
+            rawDabs.append(contentsOf: rawSampler.input(s))
+        }
+        var steadySampler = StrokeSampler(eraserOpt, .eraser, viewScale: 1)
+        var sawPrediction = false
+        for i in 0..<8 {
+            let s = Sample(point: CGPoint(x: 20 + Double(i) * 12, y: 30), pressure: 0.85, tilt: .zero, time: Double(i) * 0.008)
+            _ = steadySampler.input(s)
+            if !steadySampler.predictedDabs().isEmpty { sawPrediction = true }
+        }
+        guard sawPrediction,
+              zip(optDabs, rawDabs).contains(where: { $0.shape != $1.shape })
+        else {
+            throw InkError("笔刷库橡皮擦应支持自适应平滑与笔迹预测")
+        }
+    }
+    // Legacy EraserSettings keeps smoothing & prediction off when migrated.
     let appliedEraser = EraserSettings().applying(to: makeStrokeOptSettings(smoothing: 0.8, predictionMs: 20))
-    guard !appliedEraser.eraserProfile.smoothingEnabled, !appliedEraser.eraserProfile.predictionEnabled else {
-        throw InkError("橡皮擦配置应保持平滑与预测关闭")
+    guard !appliedEraser.profile.smoothingEnabled, !appliedEraser.profile.predictionEnabled else {
+        throw InkError("旧版橡皮擦迁移配置应保持平滑与预测关闭")
     }
     // Willow keeps raw path independent of brush smoothing/prediction settings.
     let willowEngine = Engine(gpu, width: 80, height: 80)
