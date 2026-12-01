@@ -996,8 +996,8 @@ enum ShortcutPresetID: String, CaseIterable, Codable {
     var summary: String {
         switch self {
         case .inkstoneDefault: return "原生砚绘布局，⌃⌥+拖动调笔尖，C 切换透明色"
-        case .leftHanded: return "高频工具与 ⌘⌫ 撤销集中在键盘右侧，⌘⌥+拖动适配 Mac 右侧修饰键"
-        case .cspFriendly: return "P 画笔、C 透明色、⌘⌥+拖动调笔尖、⇧+空格+拖动旋转画布"
+        case .leftHanded: return "高频工具与 ⌘⌫ 撤销集中在键盘右侧，⌥⌘+拖动适配 Mac 右侧修饰键"
+        case .cspFriendly: return "P 画笔、C 透明色、⌥⌘+拖动调笔尖、⇧+空格+拖动旋转画布"
         case .photoshopFriendly: return "经典 Photoshop 键位，⌃⌥+拖动调笔尖，⇧⌘X 液化"
         }
     }

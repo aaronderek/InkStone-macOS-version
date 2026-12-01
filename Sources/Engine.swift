@@ -939,12 +939,29 @@ final class Engine {
         var syncedGPU = false
         if let layerMask = layer.layerMask, layerMask.enabled {
             let maskValue: UInt8
-            if let maskTile = layerMask.tiles[key] {
-                do {
-                    try gpu.syncChecked()
-                    syncedGPU = true
-                } catch {
-                    return nil
+            let movedMaskTile: MTLTexture?
+            if doc.editingMask, let f = floating, f.id == id, !f.transform.isIdentity, f.affectedKeys.contains(key) {
+                let cb = gpu.command()
+                movedMaskTile = transformedTile(id, key, cb)
+                if movedMaskTile != nil {
+                    do {
+                        try gpu.commitAndWait(cb, label: "当前图层蒙版吸管取色")
+                        syncedGPU = true
+                    } catch {
+                        return nil
+                    }
+                }
+            } else {
+                movedMaskTile = nil
+            }
+            if let maskTile = movedMaskTile ?? layerMask.tiles[key] {
+                if !syncedGPU {
+                    do {
+                        try gpu.syncChecked()
+                        syncedGPU = true
+                    } catch {
+                        return nil
+                    }
                 }
                 var rgba: UInt32 = 0
                 maskTile.getBytes(&rgba, bytesPerRow: 4, from: MTLRegionMake2D(lx, ly, 1, 1), mipmapLevel: 0)
@@ -959,7 +976,7 @@ final class Engine {
         case .paper:
             return InkColor(1, 1, 1)
         case .paint:
-            if let f = floating, f.id == id, !f.transform.isIdentity, f.affectedKeys.contains(key) {
+            if !doc.editingMask, let f = floating, f.id == id, !f.transform.isIdentity, f.affectedKeys.contains(key) {
                 let cb = gpu.command()
                 guard let tile = transformedTile(id, key, cb) else { return nil }
                 do {

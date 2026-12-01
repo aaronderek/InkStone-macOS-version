@@ -1000,6 +1000,7 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
         mode = ColorPickerMode(rawValue: studio.workspaceState.colorMode) ?? .wheel
         updateAppearanceStyling()
         applyModeSelection()
+        syncShortcutTooltips()
         sync()
         accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
@@ -1564,24 +1565,49 @@ final class ColorStudioView: Plane, NSTextFieldDelegate {
         sync()
     }
 
+    func syncShortcutTooltips() {
+        let fgKey = studio.shortcuts.displayString(for: .colorToggleTransparent)
+        let swapKey = studio.shortcuts.displayString(for: .colorSwap)
+        let resetKey = studio.shortcuts.displayString(for: .colorResetDefault)
+        if let swapKey, !swapKey.isEmpty {
+            wellPair.toolTip = "点击前景色打开系统调色板 · 点击背景色交换 (\(swapKey)) · 右键设置透明色"
+            sliderPreviewBgWell.toolTip = "背景色（点击交换 \(swapKey) · 右键设为透明色）"
+            swapButton.toolTip = "交换前景与背景色 (\(swapKey))"
+        } else {
+            wellPair.toolTip = "点击前景色打开系统调色板 · 点击背景色交换 · 右键设置透明色"
+            sliderPreviewBgWell.toolTip = "背景色（点击交换 · 右键设为透明色）"
+            swapButton.toolTip = "交换前景与背景色"
+        }
+        if let fgKey, !fgKey.isEmpty {
+            transparentButton.toolTip = "透明色（将当前画笔作为橡皮使用） \(fgKey) · 右键或 ⌥ 点击设为背景色"
+        } else {
+            transparentButton.toolTip = "透明色（将当前画笔作为橡皮使用） · 右键或 ⌥ 点击设为背景色"
+        }
+        if let resetKey, !resetKey.isEmpty {
+            resetButton.toolTip = "恢复默认黑白色 (\(resetKey))"
+        } else {
+            resetButton.toolTip = "恢复默认黑白色"
+        }
+    }
+
     private func showTransparentMenu(event: NSEvent, sourceView: NSView) {
         let menu = NSMenu()
-        let toggleFG = studio.item(menu, "透明色（画笔橡皮模式）    C") { [weak self] in
+        let toggleFG = studio.contextItem(menu, "透明色（画笔橡皮模式）", action: .colorToggleTransparent) { [weak self] in
             self?.studio.toggleTransparentInk()
             self?.sync()
         }
         toggleFG.state = studio.isTransparentForeground ? .on : .off
-        let toggleBG = studio.item(menu, "将背景色设为透明") { [weak self] in
+        let toggleBG = studio.contextItem(menu, "将背景色设为透明", action: .colorToggleBackgroundTransparent) { [weak self] in
             self?.studio.toggleBackgroundTransparent()
             self?.sync()
         }
         toggleBG.state = studio.isTransparentBackground ? .on : .off
         menu.addItem(.separator())
-        studio.item(menu, "交换前景与背景色    X") { [weak self] in
+        studio.contextItem(menu, "交换前景与背景色", action: .colorSwap) { [weak self] in
             self?.studio.swapColors()
             self?.sync()
         }
-        studio.item(menu, "恢复默认黑白色    D") { [weak self] in
+        studio.contextItem(menu, "恢复默认黑白色", action: .colorResetDefault) { [weak self] in
             self?.resetDefaultColors()
         }
         NSMenu.popUpContextMenu(menu, with: event, for: sourceView)
@@ -1773,6 +1799,7 @@ final class ColorStudioPopover: NSObject, NSPopoverDelegate {
     var isShown: Bool { popover.isShown }
 
     func show(relativeTo rect: NSRect, of view: NSView, preferredEdge: NSRectEdge = .maxX) {
+        colorView.syncShortcutTooltips()
         colorView.sync()
         popover.contentSize = CGSize(width: popoverWidth, height: colorView.preferredHeight)
         popover.show(relativeTo: rect, of: view, preferredEdge: preferredEdge)

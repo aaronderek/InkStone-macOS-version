@@ -28,12 +28,12 @@ extension Studio {
 
     @discardableResult func menuItem(
         _ menu: NSMenu, _ baseTitle: String, action: ShortcutAction, register: Bool = true,
-        _ fn: @escaping () -> Void
+        titleOnly: Bool = false, _ fn: @escaping () -> Void
     ) -> NSMenuItem {
         let mi = item(menu, baseTitle, "", [], fn)
-        applyShortcut(action, baseTitle: baseTitle, to: mi)
+        applyShortcut(action, baseTitle: baseTitle, to: mi, titleOnly: titleOnly)
         if register {
-            shortcutMenuEntries.append((action, mi, baseTitle))
+            shortcutMenuEntries.append((action, mi, baseTitle, titleOnly))
         }
         return mi
     }
@@ -48,7 +48,14 @@ extension Studio {
         return mi
     }
 
-    func applyShortcut(_ action: ShortcutAction, baseTitle: String, to item: NSMenuItem) {
+    func applyShortcut(_ action: ShortcutAction, baseTitle: String, to item: NSMenuItem, titleOnly: Bool = false) {
+        if titleOnly {
+            item.keyEquivalent = ""
+            item.keyEquivalentModifierMask = []
+            let key = shortcuts.displayString(for: action) ?? ""
+            item.title = key.isEmpty ? baseTitle : "\(baseTitle)    \(key)"
+            return
+        }
         let display = shortcuts.menuDisplay(for: action)
         item.keyEquivalent = display.keyEquivalent
         item.keyEquivalentModifierMask = display.modifiers
@@ -57,7 +64,7 @@ extension Studio {
 
     func syncShortcutMenus() {
         for entry in shortcutMenuEntries {
-            applyShortcut(entry.action, baseTitle: entry.baseTitle, to: entry.item)
+            applyShortcut(entry.action, baseTitle: entry.baseTitle, to: entry.item, titleOnly: entry.titleOnly)
         }
     }
 
@@ -279,15 +286,22 @@ extension Studio {
         let tools = NSMenu(title: "工具")
         for t in Tool.allCases {
             if t == .transform {
-                contextItem(tools, t.title, action: .toolTransform) { self.use(.transform) }
+                menuItem(tools, t.title, action: .toolTransform, titleOnly: true) { self.use(.transform) }
             } else {
                 menuItem(tools, t.title, action: ShortcutAction.forTool(t)) { self.use(t) }
             }
         }
+        menuItem(tools, "切换油漆桶与渐变", action: .toolCycleFill) { _ = self.performShortcutAction(.toolCycleFill) }
         menuItem(tools, "切换柳叶铺色与擦除", action: .toolWillowMode) { self.setWillowMode(self.willowMode == .fill ? .erase : .fill) }
         let eyedropperCurrentLayerItem = menuItem(tools, "吸管仅取样当前图层", action: .eyedropperToggleSampleSource) {
             self.toggleEyedropperSampleSource()
         }
+        tools.addItem(.separator())
+
+        menuItem(tools, "减小笔尖大小", action: .brushSizeDecrease) { _ = self.performShortcutAction(.brushSizeDecrease) }
+        menuItem(tools, "增大笔尖大小", action: .brushSizeIncrease) { _ = self.performShortcutAction(.brushSizeIncrease) }
+        menuItem(tools, "降低笔刷硬度", action: .brushHardnessDecrease) { _ = self.performShortcutAction(.brushHardnessDecrease) }
+        menuItem(tools, "提高笔刷硬度", action: .brushHardnessIncrease) { _ = self.performShortcutAction(.brushHardnessIncrease) }
         tools.addItem(.separator())
 
         menuItem(tools, "打开笔刷库", action: .panelBrushLibrary) { self.showBrushLibrary() }

@@ -269,6 +269,13 @@ final class ShortcutRecorderCapsule: NSControl {
         stopRecording(notify: false)
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            stopRecording(notify: false)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     private func updateAccessibility() {
         setAccessibilityLabel("\(actionItem.title) 快捷键")
         if isRecording {
@@ -340,6 +347,7 @@ final class ShortcutRecorderCapsule: NSControl {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        if isRecording { stopRecording(notify: true) }
         let menu = NSMenu()
         let recordItem = NSMenuItem(title: "重新录制", action: #selector(contextRecord), keyEquivalent: "")
         recordItem.target = self
@@ -421,7 +429,7 @@ final class ShortcutRecorderCapsule: NSControl {
             if actionItem.kind == .canvasGesture {
                 peakModifiers.formUnion(mods)
                 needsDisplay = true
-                // Peak-modifier commit: holding ⌃⌥ (or ⌘⌥ / ⌥) and releasing with no key pressed auto-commits!
+                // Peak-modifier commit: holding ⌃⌥ (or ⌥⌘ / ⌥) and releasing with no key pressed auto-commits!
                 if mods.isEmpty && !peakModifiers.isEmpty && !gestureSawKey {
                     let trigger = CanvasGestureTrigger(keyCode: nil, modifiers: peakModifiers)
                     stopRecording(notify: true)
@@ -901,9 +909,18 @@ private final class ShortcutDetailDocumentView: Plane {
     }
 }
 
+private final class ShortcutSplitViewController: NSSplitViewController {
+    var onLayout: (() -> Void)?
+    override func splitViewDidResizeSubviews(_ notification: Notification) {
+        super.splitViewDidResizeSubviews(notification)
+        onLayout?()
+    }
+}
+
 /// Standalone, native macOS Shortcut Manager window initialized purely from `ShortcutStore`.
 final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSSearchFieldDelegate {
     private static let lastFilterKey = "Inkstone.Shortcuts.LastFilter"
+    private static let sidebarSeparatorID = NSToolbarItem.Identifier("shortcutSidebarSeparator")
     private static let presetItemID = NSToolbarItem.Identifier("shortcutPreset")
     private static let searchItemID = NSToolbarItem.Identifier("shortcutSearch")
     private static let moreItemID = NSToolbarItem.Identifier("shortcutMore")
@@ -911,8 +928,13 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
     let store: ShortcutStore
     private var storeObserver: UUID?
 
-    private let splitView = NSSplitView()
+    private let splitController = ShortcutSplitViewController()
     private let sidebarSurface = VisualSurface(material: .sidebar, blendingMode: .withinWindow)
+    let sidebarTitleLabel: NSTextField = {
+        let label = Theme.label("键盘快捷键", 17, .semibold, color: Theme.text)
+        if #available(macOS 26.0, *) { label.setAccessibilityRole(.headingRole) }
+        return label
+    }()
     private let sidebarScroll = NSScrollView()
     private let sidebarContent = Plane()
     private let sidebarDivider = Plane(Theme.line)
@@ -922,9 +944,10 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
     private let detailScroll = NSScrollView()
     private let detailDoc = ShortcutDetailDocumentView(.clear)
 
-    let presetPopUp = NSPopUpButton(frame: CGRect(x: 0, y: 0, width: 224, height: 26), pullsDown: false)
-    let searchField = NSSearchField(frame: CGRect(x: 0, y: 0, width: 220, height: 26))
-    private let moreButton = NSPopUpButton(frame: CGRect(x: 0, y: 0, width: 38, height: 26), pullsDown: true)
+    let presetPopUp = NSPopUpButton(frame: CGRect(x: 0, y: 0, width: 208, height: 26), pullsDown: false)
+    let searchField = NSSearchField(frame: CGRect(x: 0, y: 0, width: 214, height: 26))
+    private weak var searchToolbarItem: NSSearchToolbarItem?
+    private(set) weak var moreToolbarItem: NSMenuToolbarItem?
 
     private(set) var selectedFilter: ShortcutSidebarFilter = .all
     private(set) var searchQuery: String = ""
@@ -949,6 +972,8 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         )
         window.minSize = CGSize(width: 680, height: 460)
         window.title = "键盘快捷键"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
         window.toolbarStyle = .unified
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
@@ -958,8 +983,8 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         window.ownerController = self
         window.delegate = self
 
-        configureToolbar(for: window)
         configureSplitLayout(for: window)
+        configureToolbar(for: window)
 
         storeObserver = store.addObserver { [weak self] in
             self?.syncAll()
@@ -1005,6 +1030,7 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
     }
 
     func focusSearch() {
+        searchToolbarItem?.beginSearchInteraction()
         window?.makeFirstResponder(searchField)
     }
 
@@ -1013,7 +1039,6 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         activeFeedback = nil
         selectedFilter = filter
         store.defaults.set(filter.storageKey, forKey: Self.lastFilterKey)
-        window?.title = filter == .all ? "键盘快捷键" : "键盘快捷键 — \(filter.title)"
         rebuildDetail()
         updateSidebarSelection()
         detailScroll.contentView.scroll(to: .zero)
@@ -1026,6 +1051,7 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         if searchField.stringValue != query {
             searchField.stringValue = query
         }
+        updateSidebarSelection()
         rebuildDetail()
     }
 
@@ -1070,8 +1096,15 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         searchField.sendsSearchStringImmediately = true
         searchField.setAccessibilityLabel("搜索快捷键")
 
-        let moreMenu = NSMenu()
-        moreMenu.addItem(withTitle: "", action: nil, keyEquivalent: "")
+        let toolbar = NSToolbar(identifier: "InkstoneShortcutSettingsToolbar")
+        toolbar.delegate = self
+        toolbar.allowsUserCustomization = false
+        toolbar.displayMode = .iconOnly
+        window.toolbar = toolbar
+    }
+
+    private func makeMoreMenu() -> NSMenu {
+        let moreMenu = NSMenu(title: "更多快捷键操作")
         let exportItem = NSMenuItem(title: "导出快捷键方案…", action: #selector(exportScheme), keyEquivalent: "")
         exportItem.target = self
         moreMenu.addItem(exportItem)
@@ -1082,46 +1115,49 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         let resetItem = NSMenuItem(title: "恢复当前方案默认设置…", action: #selector(resetAllScheme), keyEquivalent: "")
         resetItem.target = self
         moreMenu.addItem(resetItem)
-
-        moreButton.menu = moreMenu
-        moreButton.isBordered = true
-        moreButton.bezelStyle = .push
-        (moreButton.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
-        moreButton.item(at: 0)?.image = symbol("ellipsis.circle", 14, weight: .medium)
-        moreButton.toolTip = "导入、导出或恢复默认快捷键"
-        moreButton.setAccessibilityLabel("更多快捷键操作")
-
-        let toolbar = NSToolbar(identifier: "InkstoneShortcutSettingsToolbar")
-        toolbar.delegate = self
-        toolbar.allowsUserCustomization = false
-        toolbar.displayMode = .iconOnly
-        window.toolbar = toolbar
+        return moreMenu
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.presetItemID, .flexibleSpace, Self.searchItemID, Self.moreItemID]
+        [Self.sidebarSeparatorID, Self.presetItemID, .flexibleSpace, Self.searchItemID, Self.moreItemID]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.presetItemID, .flexibleSpace, Self.searchItemID, Self.moreItemID]
+        [Self.sidebarSeparatorID, Self.presetItemID, .flexibleSpace, Self.searchItemID, Self.moreItemID]
     }
 
     func toolbar(
         _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
-        let item = NSToolbarItem(itemIdentifier: id)
         switch id {
+        case Self.sidebarSeparatorID:
+            return NSTrackingSeparatorToolbarItem(identifier: id, splitView: splitController.splitView, dividerIndex: 0)
         case Self.presetItemID:
+            let item = NSToolbarItem(itemIdentifier: id)
             item.label = "预设方案"
+            item.paletteLabel = "预设方案"
             item.view = presetPopUp
             return item
         case Self.searchItemID:
+            let item = NSSearchToolbarItem(itemIdentifier: id)
             item.label = "搜索"
-            item.view = searchField
+            item.paletteLabel = "搜索"
+            item.toolTip = "搜索快捷键 ⌘F"
+            item.searchField = searchField
+            item.preferredWidthForSearchField = 224
+            item.resignsFirstResponderWithCancel = true
+            if flag { searchToolbarItem = item }
             return item
         case Self.moreItemID:
+            let item = NSMenuToolbarItem(itemIdentifier: id)
             item.label = "更多操作"
-            item.view = moreButton
+            item.paletteLabel = "更多操作"
+            item.toolTip = "导入、导出或恢复默认快捷键"
+            item.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "更多快捷键操作")
+            item.isBordered = true
+            item.showsIndicator = false
+            item.menu = makeMoreMenu()
+            if flag { moreToolbarItem = item }
             return item
         default:
             return nil
@@ -1131,17 +1167,11 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
     // MARK: - Split Layout
 
     private func configureSplitLayout(for window: NSWindow) {
-        let root = Plane(Theme.ink)
-        root.frame = window.contentRect(forFrameRect: window.frame)
-        window.contentView = root
+        let contentBounds = window.contentRect(forFrameRect: window.frame)
+        sidebarSurface.frame = CGRect(x: 0, y: 0, width: 196, height: contentBounds.height)
+        detailHost.frame = CGRect(x: 0, y: 0, width: max(320, contentBounds.width - 196), height: contentBounds.height)
 
-        splitView.isVertical = true
-        splitView.dividerStyle = .thin
-        splitView.autoresizingMask = [.width, .height]
-        splitView.frame = root.bounds
-        splitView.delegate = self
-        root.addSubview(splitView)
-
+        sidebarSurface.addSubview(sidebarTitleLabel)
         sidebarScroll.drawsBackground = false
         sidebarScroll.borderType = .noBorder
         sidebarScroll.hasVerticalScroller = true
@@ -1158,11 +1188,36 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         detailScroll.documentView = detailDoc
         detailHost.addSubview(detailScroll)
 
-        splitView.addArrangedSubview(sidebarSurface)
-        splitView.addArrangedSubview(detailHost)
-        splitView.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
-        splitView.setHoldingPriority(.defaultLow, forSubviewAt: 1)
-        splitView.setPosition(196, ofDividerAt: 0)
+        let sidebarVC = NSViewController()
+        sidebarVC.view = sidebarSurface
+        let sidebarItem = NSSplitViewItem(viewController: sidebarVC)
+        sidebarItem.minimumThickness = 176
+        sidebarItem.maximumThickness = 236
+        sidebarItem.holdingPriority = .defaultHigh
+        sidebarItem.allowsFullHeightLayout = true
+        sidebarItem.titlebarSeparatorStyle = .none
+        sidebarItem.canCollapse = false
+        sidebarItem.canCollapseFromWindowResize = false
+
+        let detailVC = NSViewController()
+        detailVC.view = detailHost
+        let detailItem = NSSplitViewItem(viewController: detailVC)
+        detailItem.holdingPriority = .defaultLow
+        detailItem.allowsFullHeightLayout = true
+        detailItem.titlebarSeparatorStyle = .none
+        detailItem.canCollapse = false
+        detailItem.canCollapseFromWindowResize = false
+
+        splitController.splitView.isVertical = true
+        splitController.splitView.dividerStyle = .thin
+        splitController.addSplitViewItem(sidebarItem)
+        splitController.addSplitViewItem(detailItem)
+        splitController.onLayout = { [weak self] in
+            self?.layoutSidebar()
+            self?.layoutDetailCards()
+        }
+        window.contentViewController = splitController
+        splitController.splitView.setPosition(196, ofDividerAt: 0)
 
         buildSidebarRows()
         detailHost.onLayoutSubviews = { [weak self] in
@@ -1192,11 +1247,19 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
 
     private func layoutSidebar() {
         let topInset = max(52, window.map { max(0, sidebarSurface.convert($0.contentLayoutRect, from: nil).minY) } ?? 52)
+        let lightsBottom = window?.standardWindowButton(.closeButton).map {
+            sidebarSurface.convert($0.bounds, from: $0).maxY
+        }
         let w = sidebarSurface.bounds.width
         let h = sidebarSurface.bounds.height
-        sidebarScroll.frame = CGRect(x: 0, y: topInset, width: w, height: max(40, h - topInset))
+        let titleH: CGFloat = 22
+        let titleY = round(max(lightsBottom.map { $0 + 18 } ?? 52, topInset + 14))
+        sidebarTitleLabel.frame = CGRect(x: 18, y: titleY, width: max(40, w - 32), height: titleH)
 
-        var y: CGFloat = 8
+        let scrollTop = titleY + titleH + 10
+        sidebarScroll.frame = CGRect(x: 0, y: scrollTop, width: w, height: max(40, h - scrollTop))
+
+        var y: CGFloat = 4
         for (idx, row) in sidebarRows.enumerated() {
             if idx == 3 {
                 sidebarDivider.frame = CGRect(x: 16, y: y + 5, width: max(10, w - 32), height: 1)
@@ -1235,6 +1298,7 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
         let customCount = store.customOverrideCount
         if selectedFilter == .conflicts && conflictSet.isEmpty {
             selectedFilter = .all
+            store.defaults.set(selectedFilter.storageKey, forKey: Self.lastFilterKey)
         }
 
         for row in sidebarRows {
@@ -1446,7 +1510,7 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
             row.setFeedback(active.feedback, canSwap: swappable)
         }
 
-        row.recorder.onBeginRecording = { [weak self] capsule in
+        row.recorder.onBeginRecording = { [weak self, weak row] capsule in
             guard let self else { return }
             if self.activeRecorder !== capsule {
                 self.activeRecorder?.stopRecording(notify: false)
@@ -1454,7 +1518,7 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
             self.activeRecorder = capsule
             if self.activeFeedback?.action == action {
                 self.activeFeedback = nil
-                row.setFeedback(nil)
+                row?.setFeedback(nil)
                 self.layoutDetailCards()
             }
         }
@@ -1476,9 +1540,9 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
             self?.activeFeedback = nil
             _ = self?.store.swapBinding(assigning: binding, to: action, with: partner)
         }
-        row.onDismissFeedback = { [weak self] in
+        row.onDismissFeedback = { [weak self, weak row] in
             self?.activeFeedback = nil
-            row.setFeedback(nil)
+            row?.setFeedback(nil)
             self?.layoutDetailCards()
         }
         return row
@@ -1720,20 +1784,5 @@ final class ShortcutSettingsWindowController: NSWindowController, NSWindowDelega
 
     func windowWillClose(_ notification: Notification) {
         stopRecording()
-    }
-}
-
-extension ShortcutSettingsWindowController: NSSplitViewDelegate {
-    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        176
-    }
-
-    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        236
-    }
-
-    func splitViewDidResizeSubviews(_ notification: Notification) {
-        layoutSidebar()
-        layoutDetailCards()
     }
 }

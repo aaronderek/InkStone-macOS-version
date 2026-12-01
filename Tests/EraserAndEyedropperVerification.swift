@@ -405,6 +405,38 @@ func verifyEraserAndEyedropperCore(_ gpu: GPU) throws {
         }
         engine.cancelTransform()
 
+        // (e2) Regression #5: sampleCurrentLayer while doc.editingMask == true with an active mask transform
+        //      must sample transformed mask coverage and underlying untransformed paint pixels (never white mask as paint!).
+        engine.add(.paint)
+        let maskTransformLayerID = engine.doc.active
+        fillRectOnActiveLayer(engine, CGRect(x: 0, y: 0, width: 256, height: 128), color: 0x0000ff)
+        engine.createLayerMask(.black)
+        var whiteMaskBrush = makeBrushSettings(.hard, size: 48, opacity: 1, color: 0xffffff)
+        whiteMaskBrush.profile.hardness = 1
+        _ = engine.beginStroke(whiteMaskBrush, .brush)
+        engine.paint([Dab(shape: V4(64, 64, 24, 1), dynamics: V4(0, 1, 1, 0))])
+        engine.endStroke()
+        guard engine.doc.editingMask,
+              colorClose(engine.sample(CGPoint(x: 64, y: 64), source: .currentLayer), pureBlue),
+              engine.sample(CGPoint(x: 184, y: 64), source: .currentLayer) == nil
+        else {
+            throw InkError("回归 #5 前置状态异常：蒙版变换前当前图层吸管取样不符合预期")
+        }
+        guard engine.startTransform(), let maskFloating = engine.floating else {
+            throw InkError("回归 #5 前置状态异常：未能启动图层蒙版自由变换")
+        }
+        engine.setTransform(maskFloating.transform.concatenating(CGAffineTransform(translationX: 120, y: 0)))
+        let oldSpotColor = engine.sample(CGPoint(x: 64, y: 64), source: .currentLayer)
+        let movedSpotColor = engine.sample(CGPoint(x: 184, y: 64), source: .currentLayer)
+        guard oldSpotColor == nil, colorClose(movedSpotColor, pureBlue) else {
+            throw InkError("回归 #5 失败：编辑蒙版并存在未提交蒙版变换时 sampleCurrentLayer 取样错误: old=\(String(describing: oldSpotColor)) moved=\(String(describing: movedSpotColor))")
+        }
+        engine.cancelTransform()
+        engine.active(maskTransformLayerID)
+        engine.removeLayerMask(applying: false)
+        engine.removeLayer()
+        engine.active(blueLayerID)
+
         // (f) Active .paper layer samples white when visible, nil when hidden
         engine.active(paperID)
         guard colorClose(engine.sample(CGPoint(x: 300, y: 48), source: .currentLayer), pureWhite) else {
@@ -536,18 +568,34 @@ func verifyEraserAndEyedropperUI(_ gpu: GPU) throws {
     }
 
     // Layer Mask enter/exit preserves painting transparentSlot & swappedFromTransparentBG
+    // AND Regression #6: stateChanged() immediately updates bottom bar "擦除" & "颜料混色" controls.
+    studio.use(.brush)
+    studio.settings.pigment = true
+    studio.root.updateOptions()
     studio.toggleBackgroundTransparent()
     studio.swapColors()
     guard studio.transparentSlot == .foreground, studio.swappedFromTransparentBG else {
         throw InkError("蒙版保留测试前置状态错误")
     }
+    guard let maskEraseBtn = studio.root.optionItems.compactMap({ $0 as? ActionButton }).first(where: { $0.title == "擦除" }),
+          let maskPigmentBtn = studio.root.optionItems.compactMap({ $0 as? ActionButton }).first(where: { $0.title == "颜料混色" }),
+          maskEraseBtn.chosen, !maskPigmentBtn.isEnabled
+    else {
+        throw InkError("回归 #6 前置状态异常：透明前景时底栏「擦除」应选中且「颜料混色」应禁用")
+    }
     studio.engine.createLayerMask(.white)
     guard studio.transparentSlot == .none, !studio.swappedFromTransparentBG else {
         throw InkError("进入图层蒙版编辑后不应沿用彩色画布的透明前景状态")
     }
+    guard !maskEraseBtn.chosen, maskPigmentBtn.isEnabled, maskPigmentBtn.chosen else {
+        throw InkError("回归 #6 失败：进入图层蒙版编辑后底栏「擦除」与「颜料混色」按钮未立即刷新")
+    }
     studio.engine.active(studio.engine.doc.active)
     guard studio.transparentSlot == .foreground, studio.swappedFromTransparentBG else {
         throw InkError("退出图层蒙版后未恢复原有透明色状态")
+    }
+    guard maskEraseBtn.chosen, !maskPigmentBtn.isEnabled else {
+        throw InkError("回归 #6 失败：退出图层蒙版回到透明前景后底栏「擦除」与「颜料混色」按钮未立即刷新")
     }
     studio.engine.removeLayerMask(applying: false)
 
