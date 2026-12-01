@@ -9,7 +9,7 @@ final class ColorPair: Plane {
     init(_ studio: Studio) {
         self.studio = studio
         super.init()
-        toolTip = "点击前景色打开调色板 · 点击背景色交换 (X) · 右键设置透明色"
+        syncShortcutTooltips()
         setAccessibilityRole(.group)
         setAccessibilityLabel("前景色与背景色")
         setAccessibilityCustomActions([
@@ -36,6 +36,14 @@ final class ColorPair: Plane {
         ])
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    func syncShortcutTooltips() {
+        if let swapKey = studio.shortcuts.displayString(for: .colorSwap), !swapKey.isEmpty {
+            toolTip = "点击前景色打开调色板 · 点击背景色交换 (\(swapKey)) · 右键设置透明色"
+        } else {
+            toolTip = "点击前景色打开调色板 · 点击背景色交换 · 右键设置透明色"
+        }
+    }
 
     func syncAccessibilityValue() {
         let fg = studio.isTransparentForeground ? "透明色（擦除模式）" : studio.settings.color.hex
@@ -87,19 +95,19 @@ final class ColorPair: Plane {
 
     override func rightMouseDown(with e: NSEvent) {
         let menu = NSMenu()
-        let toggleFG = studio.item(menu, "透明色（画笔橡皮模式）    C") { [weak self] in
+        let toggleFG = studio.contextItem(menu, "透明色（画笔橡皮模式）", action: .colorToggleTransparent) { [weak self] in
             self?.studio.toggleTransparentInk()
         }
         toggleFG.state = studio.isTransparentForeground ? .on : .off
-        let toggleBG = studio.item(menu, "将背景色设为透明") { [weak self] in
+        let toggleBG = studio.contextItem(menu, "将背景色设为透明", action: .colorToggleBackgroundTransparent) { [weak self] in
             self?.studio.toggleBackgroundTransparent()
         }
         toggleBG.state = studio.isTransparentBackground ? .on : .off
         menu.addItem(.separator())
-        studio.item(menu, "交换前景与背景色    X") { [weak self] in
+        studio.contextItem(menu, "交换前景与背景色", action: .colorSwap) { [weak self] in
             self?.studio.swapColors()
         }
-        studio.item(menu, "恢复默认黑白色    D") { [weak self] in
+        studio.contextItem(menu, "恢复默认黑白色", action: .colorResetDefault) { [weak self] in
             self?.studio.resetDefaultColors()
         }
         NSMenu.popUpContextMenu(menu, with: e, for: self)
@@ -166,6 +174,7 @@ final class Workspace: Plane {
     private let optionsContent = Plane()
     private var optionsLayout: OptionsLayout?
     private var optionUpdates: [() -> Void] = []
+    private var optionTooltipUpdates: [() -> Void] = []
     private var items: [OptionItem] = []
     var optionItems: [NSView] { items.map(\.view) }
     var toolButtons = [Tool: ActionButton]()
@@ -252,9 +261,32 @@ final class Workspace: Plane {
             dividers.append(v)
         }
         colorPill.addSubview(pair)
+        syncShortcutTooltips()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func syncShortcutTooltips() {
+        for t in Tool.allCases {
+            guard let button = toolButtons[t] else { continue }
+            let action = ShortcutAction.forTool(t)
+            let key: String?
+            if t == .gradient && s.shortcuts.binding(for: .toolGradient) == nil {
+                key = s.shortcuts.displayString(for: .toolBucket)
+            } else {
+                key = s.shortcuts.displayString(for: action)
+            }
+            let suffix = t.isFillTool ? " · 右键切换" : (t == .eraser ? " · 右键选择笔刷" : "")
+            if let key, !key.isEmpty {
+                button.toolTip = "\(t.title)  \(key)\(suffix)"
+            } else {
+                button.toolTip = "\(t.title)\(suffix)"
+            }
+        }
+        referenceButton.toolTip = s.shortcuts.tooltip("参考图", for: .panelReference)
+        pair.syncShortcutTooltips()
+        optionTooltipUpdates.forEach { $0() }
+    }
 
     private func optionsHorizontalPadding(availOptW: CGFloat) -> CGFloat {
         availOptW < 840 ? 10 : 14
@@ -450,6 +482,7 @@ final class Workspace: Plane {
         optionsScroll.reflectScrolledClipView(optionsScroll.contentView)
         items = []
         optionUpdates = []
+        optionTooltipUpdates = []
         brushPresetButton = nil
         eraserPresetButton = nil
         wandToleranceMetric = nil
@@ -459,12 +492,13 @@ final class Workspace: Plane {
             let separator = divider ? Plane(Theme.line) : nil
             if let separator { optionsContent.addSubview(separator) }
             items.append(OptionItem(view: view, width: width, tightAfter: tightAfter, divider: separator))
-        }, update: { optionUpdates.append($0) })
+        }, update: { optionUpdates.append($0) }, updateTip: { optionTooltipUpdates.append($0) })
+        optionTooltipUpdates.forEach { $0() }
         return true
     }
 
     func makeInspectorOptions(add: (NSView) -> Void, update: (@escaping () -> Void) -> Void) {
-        makeToolOptions(compact: false, inInspector: true, add: { view, _, _, _ in add(view) }, update: update)
+        makeToolOptions(compact: false, inInspector: true, add: { view, _, _, _ in add(view) }, update: update, updateTip: { _ in })
     }
 
     func syncOptionValues() {
@@ -475,7 +509,8 @@ final class Workspace: Plane {
     private func makeToolOptions(
         compact: Bool, inInspector: Bool,
         add item: (NSView, CGFloat, Bool, Bool) -> Void,
-        update: (@escaping () -> Void) -> Void
+        update: (@escaping () -> Void) -> Void,
+        updateTip: (@escaping () -> Void) -> Void
     ) {
         func add(_ view: NSView, _ width: CGFloat, tightAfter: Bool = false, divider: Bool = false) {
             if !inInspector, let button = view as? ActionButton { button.titleTextColor = Theme.chromeText }
@@ -532,9 +567,12 @@ final class Workspace: Plane {
         }
 
         func addInvertSelection(divider: Bool = false) {
-            add(ActionButton("arrow.triangle.2.circlepath", compact ? "" : "反选", tip: "反选当前选区 ⇧⌘I") {
+            let btn = ActionButton("arrow.triangle.2.circlepath", compact ? "" : "反选",
+                                   tip: s.shortcuts.tooltip("反选当前选区", for: .selectionInvert)) {
                 s.invertSelection()
-            }, compact ? 30 : 60, divider: divider)
+            }
+            updateTip { btn.toolTip = s.shortcuts.tooltip("反选当前选区", for: .selectionInvert) }
+            add(btn, compact ? 30 : 60, divider: divider)
         }
 
         if !s.tool.isBrushStroke && !inInspector {
@@ -557,10 +595,12 @@ final class Workspace: Plane {
                 presetBtn.setAccessibilityLabel("打开笔刷库，当前" + presetBtn.title)
             }
 
-            let eraseToggle = ActionButton("eraser", compact ? "" : "擦除", tip: "当前画笔透明擦除模式 C",
+            let eraseToggle = ActionButton("eraser", compact ? "" : "擦除",
+                                           tip: s.shortcuts.tooltip("当前画笔透明擦除模式", for: .colorToggleTransparent),
                                            style: .prominent, activeGlyph: "eraser.fill") {
                 s.toggleTransparentInk()
             }
+            updateTip { eraseToggle.toolTip = s.shortcuts.tooltip("当前画笔透明擦除模式", for: .colorToggleTransparent) }
             addToggle(eraseToggle, compact ? 28 : 56, divider: true) { s.isTransparentForeground }
 
             let size = metric("笔尖", min: 1, max: 512, suffix: " px", log: true, decimals: 1) { v in
@@ -706,7 +746,8 @@ final class Workspace: Plane {
                                           target: self, action: #selector(willowModeChanged(_:)))
             Theme.configureSegments(mode, tabs: false)
             mode.setAccessibilityLabel("柳叶笔模式")
-            mode.toolTip = "切换柳叶铺色和擦除 ⇧K"
+            mode.toolTip = s.shortcuts.tooltip("切换柳叶铺色和擦除", for: .toolWillowMode)
+            updateTip { mode.toolTip = s.shortcuts.tooltip("切换柳叶铺色和擦除", for: .toolWillowMode) }
             add(mode, 104, divider: true)
             update { mode.selectedSegment = (s.engine.willow?.mode ?? s.willowMode).rawValue }
             let opacity = metric("不透明度", min: 0, max: 100, suffix: "%") {
@@ -802,9 +843,12 @@ final class Workspace: Plane {
             add(hintLabel, hintW, divider: hasSelection)
             if hasSelection {
                 addInvertSelection()
-                add(ActionButton("xmark.circle", compact ? "" : "取消选择", tip: "取消选择 ⌘D") {
+                let deselectBtn = ActionButton("xmark.circle", compact ? "" : "取消选择",
+                                               tip: s.shortcuts.tooltip("取消选择", for: .selectionDeselect)) {
                     s.clearSelection()
-                }, compact ? 30 : 82)
+                }
+                updateTip { deselectBtn.toolTip = s.shortcuts.tooltip("取消选择", for: .selectionDeselect) }
+                add(deselectBtn, compact ? 30 : 82)
             }
         } else if s.tool == .liquify {
             let mode = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -825,7 +869,17 @@ final class Workspace: Plane {
             }
             size.slider.setAccessibilityLabel("液化大小")
             size.field.setAccessibilityLabel("液化大小数值")
-            size.slider.toolTip = "调整液化笔刷直径  [ / ]"
+            let syncLiquifyTip = {
+                let dec = s.shortcuts.displayString(for: .brushSizeDecrease)
+                let inc = s.shortcuts.displayString(for: .brushSizeIncrease)
+                if let dec, let inc {
+                    size.slider.toolTip = "调整液化笔刷直径  \(dec) / \(inc)"
+                } else {
+                    size.slider.toolTip = "调整液化笔刷直径"
+                }
+            }
+            syncLiquifyTip()
+            updateTip(syncLiquifyTip)
             addMetric(size, compact ? 104 : 140) { s.liquifySize }
         } else if [.move, .transform].contains(s.tool) {
             let actions: [(String, String, () -> Void)] = [
@@ -851,14 +905,32 @@ final class Workspace: Plane {
             )
             Theme.configureSegments(sourceControl, tabs: false)
             sourceControl.setAccessibilityLabel("吸管取样范围")
-            sourceControl.toolTip = "切换吸管取样范围（所有可见图层 / 仅当前图层） ⇧I · 按住 ⌥ 临时取色同样生效"
+            let syncPickerTip = {
+                let toggleKey = s.shortcuts.displayString(for: .eyedropperToggleSampleSource)
+                let holdKey = s.shortcuts.gestureTrigger(for: .gestureEyedropper)?.compactTriggerString ?? "⌥"
+                if let toggleKey, !toggleKey.isEmpty {
+                    sourceControl.toolTip = "切换吸管取样范围（所有可见图层 / 仅当前图层） \(toggleKey) · 按住 \(holdKey) 临时取色同样生效"
+                } else {
+                    sourceControl.toolTip = "切换吸管取样范围（所有可见图层 / 仅当前图层） · 按住 \(holdKey) 临时取色同样生效"
+                }
+            }
+            syncPickerTip()
+            updateTip(syncPickerTip)
             add(sourceControl, 148)
             update {
                 sourceControl.selectedSegment = EyedropperSampleSource.allCases.firstIndex(of: s.eyedropperSampleSource) ?? 0
             }
         } else {
-            add(ActionButton("arrow.down.right.and.arrow.up.left", "适合窗口", tip: "适合窗口 ⌘0") { s.stage.fit() }, 92)
-            add(ActionButton("viewfinder", "100%", tip: "原始尺寸 ⌘1") { s.stage.setPixelZoom(1) }, 70)
+            let fitBtn = ActionButton("arrow.down.right.and.arrow.up.left", "适合窗口",
+                                      tip: s.shortcuts.tooltip("适合窗口", for: .viewFit)) { s.stage.fit() }
+            let actualBtn = ActionButton("viewfinder", "100%",
+                                         tip: s.shortcuts.tooltip("原始尺寸", for: .viewActualPixels)) { s.stage.setPixelZoom(1) }
+            updateTip {
+                fitBtn.toolTip = s.shortcuts.tooltip("适合窗口", for: .viewFit)
+                actualBtn.toolTip = s.shortcuts.tooltip("原始尺寸", for: .viewActualPixels)
+            }
+            add(fitBtn, 92)
+            add(actualBtn, 70)
         }
     }
 
@@ -1199,6 +1271,10 @@ final class Studio: NSObject, NSWindowDelegate {
     let engine: Engine
     let workspaceDefaults: UserDefaults
     let presetStore: BrushPresetStore
+    let shortcuts: ShortcutStore
+    private var shortcutsObserver: UUID?
+    private lazy var shortcutSettings = ShortcutSettingsWindowController(store: shortcuts)
+    var shortcutMenuEntries: [(action: ShortcutAction, item: NSMenuItem, baseTitle: String)] = []
     var workspaceState: WorkspaceState { didSet { scheduleWorkspaceSave() } }
     var pendingWorkspaceSave: DispatchWorkItem?
     var suppressWorkspaceSave = false
@@ -1296,6 +1372,7 @@ final class Studio: NSObject, NSWindowDelegate {
     init(_ gpu: GPU, defaults: UserDefaults = .standard, recoveryStore: RecoveryStore? = nil) {
         workspaceDefaults = defaults
         presetStore = BrushPresetStore(defaults: defaults)
+        shortcuts = ShortcutStore(defaults: defaults)
         workspaceState = WorkspaceState.load(from: defaults)
         self.recoveryStore = recoveryStore ?? RecoveryStore()
         engine = Engine(gpu)
@@ -1328,13 +1405,32 @@ final class Studio: NSObject, NSWindowDelegate {
         }
         pressureSource = pressure
         pressure.resume()
+        shortcutsObserver = shortcuts.addObserver { [weak self] in
+            self?.syncShortcutsUI()
+        }
     }
 
     deinit {
+        if let shortcutsObserver {
+            shortcuts.removeObserver(shortcutsObserver)
+        }
         recoveryTimer?.invalidate()
         pressureSource?.cancel()
         if let splitResizeObserver {
             NotificationCenter.default.removeObserver(splitResizeObserver)
+        }
+    }
+
+    func openShortcutSettings() {
+        shortcutSettings.show(anchorWindow: NSApp.mainWindow ?? window ?? gallery?.window)
+    }
+
+    func syncShortcutsUI() {
+        syncShortcutMenus()
+        if window != nil {
+            root.syncShortcutTooltips()
+            documentToolbar.syncShortcutTooltips()
+            stage.syncShortcutTooltips()
         }
     }
 
@@ -1906,15 +2002,10 @@ final class Studio: NSObject, NSWindowDelegate {
     @objc func systemColor(_ sender: NSColorPanel) { setColor(InkColor(sender.color)) }
 
     func key(_ event: NSEvent) -> Bool {
-        guard let ch = event.charactersIgnoringModifiers?.lowercased() else { return false }
-        if event.modifierFlags.intersection([.command, .control]).isEmpty {
-            if event.keyCode == 49 {
-                stage.input.spaceHeld = true
-                stage.input.updatePointer()
-                stage.input.needsDisplay = true
-                return true
-            }
-            if event.keyCode == 53 {
+        let noCmdCtrl = event.modifierFlags.intersection([.command, .control]).isEmpty
+        if noCmdCtrl {
+            if event.keyCode == KeyCodeMap.escape {
+                if stage.input.cancelBrushResize() { return true }
                 if stage.input.cancelLiquifyContact() { return true }
                 if stage.input.cancelWillowContact() { return true }
                 if stage.input.cancelRotation() { return true }
@@ -1931,23 +2022,21 @@ final class Studio: NSObject, NSWindowDelegate {
                 }
                 return true
             }
-            if [36, 76].contains(event.keyCode), engine.floating != nil {
+            if [KeyCodeMap.returnKey, KeyCodeMap.keypadEnter].contains(event.keyCode), engine.floating != nil {
                 engine.applyTransform()
                 return true
             }
-            if [51, 117].contains(event.keyCode) {
-                if event.modifierFlags.contains(.option) {
-                    if isTransparentForeground {
-                        engine.clearPixels()
-                    } else {
-                        engine.editPixels(fill: settings.color)
-                    }
-                } else {
-                    engine.clearPixels()
-                }
-                return true
-            }
-            if let n = Int(ch), (0...9).contains(n) {
+        }
+
+        if let action = shortcuts.action(forKeyDown: event, canvasOnly: true) {
+            return performShortcutAction(action, isRepeat: event.isARepeat)
+        }
+
+        if noCmdCtrl && event.modifierFlags.intersection([.option, .shift]).isEmpty {
+            if shortcuts.digitKeysSetOpacity,
+               let code = KeyCodeMap.resolvedKeyCode(from: event),
+               let n = KeyCodeMap.digitValue(for: code)
+            {
                 let opacity: Float = n == 0 ? 1 : Float(n) / 10
                 switch tool {
                 case .willow: willowOpacity = opacity
@@ -1957,106 +2046,242 @@ final class Studio: NSObject, NSWindowDelegate {
                 if tool.isBrushStroke { inspector.refreshBrushPreview() }
                 return true
             }
-            let leftBracket = ch == "[" || ch == "【" || ch == "［"
-            let rightBracket = ch == "]" || ch == "】" || ch == "］"
-            if event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.option),
-                leftBracket || rightBracket || ch == "{" || ch == "}"
-            {
-                let step: Float = leftBracket || ch == "{" ? -0.05 : 0.05
-                guard tool.isBrushStroke else { return true }
-                let hardness = clamp(settings.profile.hardness + step, 0, 1)
-                if hardness != settings.profile.hardness {
-                    settings.profile.hardness = hardness
-                    syncBrushUI()
-                }
-                note((tool == .eraser ? "橡皮擦硬度 " : "笔刷硬度 ") + "\(Int((hardness * 100).rounded()))%")
-                return true
+        }
+
+        if noCmdCtrl && !event.modifierFlags.contains(.option),
+           [KeyCodeMap.leftArrow, KeyCodeMap.rightArrow, KeyCodeMap.downArrow, KeyCodeMap.upArrow].contains(event.keyCode),
+           [Tool.move, .transform].contains(tool),
+           engine.startTransform(), let f = engine.floating
+        {
+            let n: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+            let delta: CGPoint
+            switch event.keyCode {
+            case KeyCodeMap.leftArrow: delta = CGPoint(x: -n, y: 0)
+            case KeyCodeMap.rightArrow: delta = CGPoint(x: n, y: 0)
+            case KeyCodeMap.downArrow: delta = CGPoint(x: 0, y: n)
+            default: delta = CGPoint(x: 0, y: -n)
             }
-            if leftBracket || rightBracket {
-                if tool == .willow { return true }
-                let sizeFactor: CGFloat = pow(2, 1.0 / 8)
-                if tool == .liquify {
-                    let sizes = LiquifyStroke.sizes
-                    liquifySize = clamp((rightBracket ? liquifySize * sizeFactor : liquifySize / sizeFactor).rounded(),
-                                        sizes.lowerBound, sizes.upperBound)
-                    root.updateOptions()
-                    stage.input.needsDisplay = true
-                    return true
-                }
-                let size = clamp(rightBracket ? settings.size * sizeFactor : settings.size / sizeFactor, 1, 512)
-                settings.size = size
-                saveSize()
+            engine.setTransform(f.transform.concatenating(CGAffineTransform(translationX: delta.x, y: delta.y)))
+            if tool == .move { engine.applyTransform() }
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func performShortcutAction(_ action: ShortcutAction, isRepeat: Bool = false) -> Bool {
+        let repeatable: Bool
+        switch action {
+        case .brushSizeDecrease, .brushSizeIncrease,
+             .brushHardnessDecrease, .brushHardnessIncrease,
+             .viewRotateLeft, .viewRotateRight, .viewZoomIn, .viewZoomOut,
+             .layerMoveUp, .layerMoveDown, .editUndo, .editRedo:
+            repeatable = true
+        default:
+            repeatable = false
+        }
+        if isRepeat && !repeatable { return true }
+
+        switch action {
+        case .toolBucket:
+            if shortcuts.binding(for: .toolGradient) == nil {
+                use(fillTool)
+            } else if tool != .bucket {
+                use(.bucket)
+            }
+        case .toolGradient:
+            if tool != .gradient { use(.gradient) }
+        case .toolCycleFill:
+            use(fillTool == .bucket ? .gradient : .bucket)
+        case .toolWillowMode:
+            setWillowMode(willowMode == .fill ? .erase : .fill)
+        case .eyedropperToggleSampleSource:
+            toggleEyedropperSampleSource()
+        case .toolBrush, .toolSmudge, .toolEraser, .toolWillow, .toolPicker,
+             .toolLasso, .toolWand, .toolMove, .toolLiquify, .toolTransform, .toolHand, .toolZoom:
+            if let t = action.tool, t != tool { use(t) }
+
+        case .brushSizeDecrease, .brushSizeIncrease:
+            if tool == .willow { return true }
+            let increase = action == .brushSizeIncrease
+            let sizeFactor: CGFloat = pow(2, 1.0 / 8)
+            if tool == .liquify {
+                let sizes = LiquifyStroke.sizes
+                liquifySize = clamp((increase ? liquifySize * sizeFactor : liquifySize / sizeFactor).rounded(),
+                                    sizes.lowerBound, sizes.upperBound)
                 root.updateOptions()
-                if tool.isBrushStroke { inspector.refreshBrushPreview() }
                 stage.input.needsDisplay = true
                 return true
             }
-            if ch == "x" {
-                swapColors()
-                return true
+            let size = clamp(increase ? settings.size * sizeFactor : settings.size / sizeFactor, 1, 512)
+            settings.size = size
+            saveSize()
+            root.updateOptions()
+            if tool.isBrushStroke { inspector.refreshBrushPreview() }
+            stage.input.needsDisplay = true
+
+        case .brushHardnessDecrease, .brushHardnessIncrease:
+            guard tool.isBrushStroke else { return true }
+            let step: Float = action == .brushHardnessIncrease ? 0.05 : -0.05
+            let hardness = clamp(settings.profile.hardness + step, 0, 1)
+            if hardness != settings.profile.hardness {
+                settings.profile.hardness = hardness
+                syncBrushUI()
             }
-            if ch == "c", !event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.option) {
-                if !event.isARepeat { toggleTransparentInk() }
-                return true
+            note((tool == .eraser ? "橡皮擦硬度 " : "笔刷硬度 ") + "\(Int((hardness * 100).rounded()))%")
+
+        case .colorToggleTransparent:
+            toggleTransparentInk()
+        case .colorToggleBackgroundTransparent:
+            toggleBackgroundTransparent()
+        case .colorSwap:
+            swapColors()
+        case .colorResetDefault:
+            resetDefaultColors()
+        case .eraserSyncToCurrentBrush:
+            syncEraserToCurrentBrush()
+        case .brushTogglePigment:
+            settings.pigment.toggle()
+            root.updateOptions()
+        case .brushTogglePressureSize:
+            if !tool.isBrushStroke { use(.brush) }
+            settings.profile.pressureSizeEnabled.toggle()
+            syncBrushUI()
+        case .brushTogglePressureOpacity:
+            if !tool.isBrushStroke { use(.brush) }
+            settings.profile.pressureOpacityEnabled.toggle()
+            syncBrushUI()
+        case .brushTogglePressureFlow:
+            if !tool.isBrushStroke { use(.brush) }
+            settings.profile.pressureFlowEnabled.toggle()
+            syncBrushUI()
+        case .smudgeToggleAxisLock:
+            settings.axisLock.toggle()
+            root.updateOptions()
+
+        case .viewFit:
+            stage.fit()
+        case .viewActualPixels:
+            stage.setPixelZoom(1)
+        case .viewZoomIn:
+            stage.setZoom(stage.zoom * 1.25)
+        case .viewZoomOut:
+            stage.setZoom(stage.zoom / 1.25)
+        case .viewFlipHorizontal:
+            stage.flipHorizontal()
+        case .viewFlipVertical:
+            stage.flipVertical()
+        case .viewRotateLeft:
+            stage.rotateBy(-.pi / 12)
+        case .viewRotateRight:
+            stage.rotateBy(.pi / 12)
+        case .viewResetOrientation:
+            stage.resetViewOrientation()
+        case .viewToggleFullScreen:
+            window?.toggleFullScreen(nil)
+
+        case .layerNew:
+            engine.add(.paint)
+        case .layerNewGroup:
+            engine.add(.group)
+        case .layerGroupActive:
+            engine.groupActive()
+        case .layerToggleVisible:
+            engine.attribute(engine.doc.active, "图层可见性") { $0.visible.toggle() }
+        case .layerDuplicate:
+            engine.duplicate()
+        case .layerRename:
+            rename(engine.doc.active)
+        case .layerMoveUp:
+            engine.shiftLayer(1)
+        case .layerMoveDown:
+            engine.shiftLayer(-1)
+        case .layerToggleClipping:
+            engine.toggleClip()
+        case .layerToggleAlphaLock:
+            engine.toggleLock()
+        case .layerLoadAlpha:
+            engine.selectAlpha(engine.doc.active)
+        case .layerMergeDown:
+            guard let owner = window, owner.isKeyWindow || NSApp.keyWindow?.parent === owner else { return true }
+            stage.input.endContact()
+            engine.mergeDown()
+        case .layerMergeGroup:
+            engine.mergeGroup()
+        case .layerMergeVisible:
+            engine.mergeVisible()
+        case .layerDelete:
+            engine.removeLayer()
+        case .layerMaskToggleSolo:
+            engine.toggleMaskPreview()
+        case .layerMaskToggleEnabled:
+            engine.toggleLayerMask()
+
+        case .selectionDeselect:
+            clearSelection()
+        case .selectionInvert:
+            invertSelection()
+        case .selectionRefine:
+            refineSelectionDialog()
+        case .editFillForeground:
+            if isTransparentForeground { engine.clearPixels() } else { engine.editPixels(fill: settings.color) }
+        case .editFillBackground:
+            if isTransparentBackground { engine.clearPixels() } else { engine.editPixels(fill: background) }
+        case .editClearPixels:
+            engine.clearPixels()
+        case .transformFlipH:
+            use(.transform)
+            engine.relativeTransform(scaleX: -1)
+        case .transformFlipV:
+            use(.transform)
+            engine.relativeTransform(scaleY: -1)
+        case .transformRotate90:
+            use(.transform)
+            engine.relativeTransform(angle: .pi / 2)
+
+        case .editUndo:
+            engine.undo()
+        case .editRedo:
+            engine.redo()
+        case .editSearch:
+            if gallery?.window?.isKeyWindow == true {
+                gallery?.focusSearch(nil)
+            } else if window?.isVisible == true {
+                showBrushLibrary()
+                inspector.library.focusSearch()
             }
-            if ch == "d" {
-                resetDefaultColors()
-                return true
-            }
-            if ch == "i", event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.option) {
-                if !event.isARepeat { toggleEyedropperSampleSource() }
-                return true
-            }
-            if ch == "f" {
-                if event.modifierFlags.contains(.shift) {
-                    stage.flipVertical()
-                } else {
-                    stage.flipHorizontal()
-                }
-                return true
-            }
-            if ch == "," {
-                stage.rotateBy(-.pi / 12)
-                return true
-            }
-            if ch == "." {
-                stage.rotateBy(.pi / 12)
-                return true
-            }
-            if ch == "\\" {
-                stage.resetViewOrientation()
-                return true
-            }
-            if ch == "k", event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.option) {
-                if !event.isARepeat { setWillowMode(willowMode == .fill ? .erase : .fill) }
-                return true
-            }
-            if ch == "g", !event.modifierFlags.contains(.option) {
-                if event.modifierFlags.contains(.shift) {
-                    use(fillTool == .bucket ? .gradient : .bucket)
-                } else {
-                    use(fillTool)
-                }
-                return true
-            }
-            if let t = Tool.allCases.first(where: { !$0.isFillTool && $0.key.lowercased() == ch }) {
-                if !event.isARepeat && t != tool { use(t) }
-                return true
-            }
-            if [123, 124, 125, 126].contains(event.keyCode), [Tool.move, .transform].contains(tool),
-                engine.startTransform(), let f = engine.floating
-            {
-                let n: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
-                let delta = [
-                    123: CGPoint(x: -n, y: 0), 124: CGPoint(x: n, y: 0), 125: CGPoint(x: 0, y: n),
-                    126: CGPoint(x: 0, y: -n),
-                ][Int(event.keyCode)]!
-                engine.setTransform(f.transform.concatenating(CGAffineTransform(translationX: delta.x, y: delta.y)))
-                if tool == .move { engine.applyTransform() }
-                return true
-            }
+        case .fileNew:
+            if gallery?.window?.isKeyWindow == true { gallery?.createNewCanvas() } else { showNewCanvasSheet() }
+        case .fileOpen:
+            if gallery?.window?.isKeyWindow == true { gallery?.importFilesPanel() } else { openPanel() }
+        case .filePlaceImage:
+            placeImagePanel()
+        case .fileCanvasProperties:
+            showCanvasPropertiesSheet()
+        case .fileReturnGallery:
+            returnToGallery()
+        case .fileSave:
+            save()
+        case .fileSaveAs:
+            writeProject(forcePanel: true)
+        case .fileExport:
+            if gallery?.window?.isKeyWindow == true, let g = gallery { g.exportSelectedProject() } else { exportDialog() }
+
+        case .panelToggleInspector:
+            toggleInspector()
+        case .panelBrushLibrary:
+            showBrushLibrary()
+        case .panelBrushParams:
+            showBrushParameters()
+        case .panelReference:
+            showReferenceWindow()
+        case .panelGradientMap:
+            showGradientPanel()
+
+        case .gesturePan, .gestureRotate, .gestureRotateAlt, .gestureResizeBrush, .gestureEyedropper:
+            return false
         }
-        return false
+        return true
     }
 
     func bucketFill(at point: CGPoint) {

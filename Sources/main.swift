@@ -35,6 +35,12 @@ final class Application: NSObject, NSApplicationDelegate {
             } else {
                 NSApp.activate(ignoringOtherApps: true)
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak g, weak s] in
+                WhatsNewWindowController.shared.presentIfNeeded(
+                    anchorWindow: NSApp.mainWindow ?? g?.window ?? s?.window,
+                    onOpenShortcutSettings: { [weak s] in s?.openShortcutSettings() }
+                )
+            }
         } catch {
             fputs("Inkstone: \(error)\n", stderr)
             let a = NSAlert(error: error)

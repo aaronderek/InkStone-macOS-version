@@ -279,6 +279,7 @@ final class CanvasStage: NSView, MTKViewDelegate {
         transientLabel.alignment = .center
         transientHUD.pill.addSubview(transientLabel)
         addSubview(transientHUD)
+        syncShortcutTooltips()
 
         let nc = NSWorkspace.shared.notificationCenter
         observers.append(
@@ -485,6 +486,15 @@ final class CanvasStage: NSView, MTKViewDelegate {
             transientHUD.frame = CGRect(x: px, y: py, width: w, height: h)
             transientLabel.frame = CGRect(x: 8, y: 5, width: w - 16, height: 16)
         }
+    }
+
+    func syncShortcutTooltips() {
+        if let resetKey = studio.shortcuts.displayString(for: .viewResetOrientation), !resetKey.isEmpty {
+            orientationResetBtn.toolTip = "点击重置画布旋转与翻转 (\(resetKey))"
+        } else {
+            orientationResetBtn.toolTip = "点击重置画布旋转与翻转"
+        }
+        flipHButton.toolTip = studio.shortcuts.tooltip("水平翻转视图", for: .viewFlipHorizontal)
     }
 
     func updateHUD(layerName: String) {
@@ -840,7 +850,10 @@ final class CanvasStage: NSView, MTKViewDelegate {
     }
 }
 
-private enum Gesture { case idle, paint, liquify, fill, willow, gradient, pan, rotate, rotateReleased, zoom, zoomReleased, pick, lasso, transform, wander }
+private enum Gesture {
+    case idle, paint, liquify, fill, willow, gradient, pan, rotate, rotateReleased, zoom, zoomReleased,
+         resizeBrush, resizeReleased, pick, lasso, transform, wander
+}
 
 private struct GradientDrag {
     let onMask: Bool
@@ -927,8 +940,9 @@ final class CanvasInput: NSView {
     private var previousWasTransparent = false, sampledColor: InkColor?, pickDidSample = false
     private var hoverTilt = V2.zero
     private var canvasCursor: NSCursor?
+    private enum ResizeAxisLock { case unlocked, horizontal, vertical }
     private var rotateStartScreen: CGFloat = 0, rotateStartAngle: CGFloat?
-    private var rotationKeyCode: UInt16?
+    private var rotateTriggerKeyCode: UInt16?
     private var rotationUsesShortcut = false
     private var zoomKeyCode: UInt16?
     private var zoomUsesShortcut = false
@@ -936,10 +950,27 @@ final class CanvasInput: NSView {
     private var zoomDidDrag = false
     private var zoomStartValue: CGFloat = 1
     private var zoomAnchor = CGPoint.zero
+    private var resizeAnchor = CGPoint.zero
+    private var resizeStartSize: CGFloat = 0
+    private var resizeStartHardness: CGFloat?
+    private var resizeAxisLock: ResizeAxisLock = .unlocked
+    private var heldKeyCodes = Set<UInt16>()
+    private var heldModifiers = ShortcutModifiers()
     private var path: [CGPoint] = [], maskOp = MaskOp.replace
     private var gradientDrag: GradientDrag?
     private var transformStart = CGAffineTransform.identity, handle = -1
-    var spaceHeld = false, optionHeld = false
+    var spaceHeld: Bool {
+        get { heldKeyCodes.contains(KeyCodeMap.space) }
+        set {
+            if newValue { heldKeyCodes.insert(KeyCodeMap.space) } else { heldKeyCodes.remove(KeyCodeMap.space) }
+        }
+    }
+    var optionHeld: Bool {
+        get { heldModifiers.contains(.option) }
+        set {
+            if newValue { heldModifiers.insert(.option) } else { heldModifiers.remove(.option) }
+        }
+    }
     var isImageDropTarget = false
     private var eraserDevices = Set<Int>()
     private var ignoreTabletUntilLift = false
@@ -1045,11 +1076,33 @@ final class CanvasInput: NSView {
         canvasCursor = nil
     }
 
+    private var toolSupportsBrushResize: Bool {
+        [.brush, .eraser, .smudge, .liquify].contains(studio.tool)
+    }
+
+    private var toolSupportsTempEyedropper: Bool {
+        [.brush, .eraser, .smudge, .willow].contains(studio.tool)
+    }
+
+    private func resolvedActiveGesture(modifiers: ShortcutModifiers? = nil) -> ShortcutAction? {
+        studio.shortcuts.resolveCanvasGesture(
+            heldKeyCodes: heldKeyCodes,
+            modifiers: modifiers ?? heldModifiers,
+            toolSupportsBrushResize: toolSupportsBrushResize,
+            toolSupportsTempEyedropper: toolSupportsTempEyedropper
+        )
+    }
+
     private func showsTip(at point: CGPoint) -> Bool {
-        [.brush, .eraser, .smudge, .liquify].contains(studio.tool) && !spaceHeld && rotationKeyCode == nil
-            && zoomKeyCode == nil && gesture != .zoom && gesture != .zoomReleased
-            && (gesture == .paint || gesture == .liquify || (gesture == .idle && (!optionHeld || studio.tool == .liquify)))
-            && bounds.contains(point) && engine.doc.bounds.contains(stage.docPoint(point))
+        guard [.brush, .eraser, .smudge, .liquify].contains(studio.tool) else { return false }
+        guard gesture != .zoom, gesture != .zoomReleased, gesture != .rotate, gesture != .rotateReleased,
+              gesture != .resizeBrush, gesture != .resizeReleased
+        else { return false }
+        if gesture == .paint || gesture == .liquify {
+            return bounds.contains(point) && engine.doc.bounds.contains(stage.docPoint(point))
+        }
+        guard gesture == .idle, resolvedActiveGesture() == nil else { return false }
+        return bounds.contains(point) && engine.doc.bounds.contains(stage.docPoint(point))
     }
 
     func updatePointer() {
@@ -1058,11 +1111,22 @@ final class CanvasInput: NSView {
             return
         }
         let cursor: NSCursor
-        if gesture == .rotate || gesture == .pan {
+        if gesture == .resizeBrush {
+            cursor = resizeAxisLock == .vertical ? .resizeUpDown : .resizeLeftRight
+        } else if gesture == .rotate || gesture == .pan {
             cursor = .closedHand
-        } else if rotationKeyCode != nil || spaceHeld || studio.tool == .hand || studio.tool == .move {
+        } else if gesture == .zoom || gesture == .zoomReleased {
+            cursor = .crosshair
+        } else if gesture == .idle, let active = resolvedActiveGesture() {
+            switch active {
+            case .gestureResizeBrush: cursor = .resizeLeftRight
+            case .gesturePan, .gestureRotate, .gestureRotateAlt: cursor = .openHand
+            case .toolZoom, .gestureEyedropper: cursor = .crosshair
+            default: cursor = .crosshair
+            }
+        } else if studio.tool == .hand || studio.tool == .move {
             cursor = .openHand
-        } else if zoomKeyCode != nil || gesture == .zoom || gesture == .zoomReleased || studio.tool == .zoom {
+        } else if studio.tool == .zoom {
             cursor = .crosshair
         } else if showsTip(at: point) {
             cursor = Self.transparentCursor
@@ -1156,9 +1220,27 @@ final class CanvasInput: NSView {
     }
 
     override func flagsChanged(with e: NSEvent) {
-        optionHeld = e.modifierFlags.contains(.option)
+        heldModifiers = ShortcutModifiers(nsFlags: e.modifierFlags)
         updatePointer()
         needsDisplay = true
+    }
+
+    private func showBrushResizeHUD(size: CGFloat?, hardness: CGFloat?) {
+        let radius = studio.activeTipSize * stage.zoom / 2
+        let anchor = CGPoint(x: resizeAnchor.x - 16, y: max(46, resizeAnchor.y - radius + 12))
+        let text: String
+        if let hardness {
+            text = "硬度 \(Int((hardness * 100).rounded()))%"
+        } else if let size {
+            if studio.tool == .liquify || abs(size.rounded() - size) < 0.05 {
+                text = "\(Int(size.rounded())) px"
+            } else {
+                text = String(format: "%.1f px", size)
+            }
+        } else {
+            return
+        }
+        stage.showTransientHUD(text: text, at: anchor)
     }
 
     private func modifiers(_ e: NSEvent) -> MaskOp {
@@ -1184,25 +1266,61 @@ final class CanvasInput: NSView {
         hover = v
         press = v
         panStart = stage.offset
-        if rotationKeyCode != nil || (spaceHeld && e.modifierFlags.contains(.option)) {
-            gesture = .rotate
-            rotationUsesShortcut = rotationKeyCode != nil
-            rotateStartScreen = stage.screenRotation
-            rotateStartAngle = rotationAngle(at: v)
-            let deg = Int((stage.screenRotation * 180 / .pi).rounded())
-            stage.showTransientHUD(text: "\(deg)°", at: v)
-            updatePointer()
-            return
+        let currentMods = ShortcutModifiers(nsFlags: e.modifierFlags)
+        heldModifiers = currentMods
+
+        if let activeGesture = resolvedActiveGesture(modifiers: currentMods) {
+            switch activeGesture {
+            case .gestureResizeBrush:
+                gesture = .resizeBrush
+                resizeAnchor = v
+                resizeStartSize = studio.activeTipSize
+                resizeStartHardness = studio.activeTipHardness
+                resizeAxisLock = .unlocked
+                showBrushResizeHUD(size: resizeStartSize, hardness: nil)
+                updatePointer()
+                needsDisplay = true
+                return
+            case .gestureRotate, .gestureRotateAlt:
+                gesture = .rotate
+                rotateTriggerKeyCode = studio.shortcuts.gestureTrigger(for: activeGesture)?.keyCode
+                rotationUsesShortcut = rotateTriggerKeyCode != nil
+                rotateStartScreen = stage.screenRotation
+                rotateStartAngle = rotationAngle(at: v)
+                let deg = Int((stage.screenRotation * 180 / .pi).rounded())
+                stage.showTransientHUD(text: "\(deg)°", at: v)
+                updatePointer()
+                return
+            case .gesturePan:
+                gesture = .pan
+                updatePointer()
+                return
+            case .toolZoom:
+                gesture = .zoom
+                zoomUsesShortcut = zoomKeyCode != nil
+                if zoomUsesShortcut { zoomUsedDuringHold = true }
+                zoomDidDrag = false
+                zoomStartValue = stage.zoom
+                zoomAnchor = v
+                updatePointer()
+                return
+            case .gestureEyedropper:
+                guard engine.doc.bounds.contains(p) else { return }
+                startPick(at: p)
+                return
+            default:
+                break
+            }
         }
-        if spaceHeld || tool == .hand {
+
+        if tool == .hand {
             gesture = .pan
             updatePointer()
             return
         }
-        if zoomKeyCode != nil || tool == .zoom {
+        if tool == .zoom {
             gesture = .zoom
-            zoomUsesShortcut = zoomKeyCode != nil
-            if zoomUsesShortcut { zoomUsedDuringHold = true }
+            zoomUsesShortcut = false
             zoomDidDrag = false
             zoomStartValue = stage.zoom
             zoomAnchor = v
@@ -1225,17 +1343,8 @@ final class CanvasInput: NSView {
             return
         }
         guard engine.doc.bounds.contains(p) else { return }
-        if tool == .picker || (e.modifierFlags.contains(.option) && [.brush, .eraser, .smudge, .willow].contains(tool)) {
-            gesture = .pick
-            updatePointer()
-            previousColor = studio.settings.color
-            previousWasTransparent = studio.isTransparentForeground
-            sampledColor = nil
-            pickDidSample = false
-            if !engine.doc.editingMask && studio.eyedropperSampleSource == .currentLayer && !engine.doc.isVisible(engine.doc.active) {
-                studio.note("当前图层已隐藏")
-            }
-            pick(p)
+        if tool == .picker {
+            startPick(at: p)
             return
         }
         if tool == .liquify {
@@ -1548,13 +1657,15 @@ final class CanvasInput: NSView {
         }
         stage.hideTransientHUD()
         gesture = .idle
-        spaceHeld = false
-        optionHeld = false
-        rotationKeyCode = nil
+        heldKeyCodes.removeAll()
+        heldModifiers = []
+        rotateTriggerKeyCode = nil
+        rotationUsesShortcut = false
         zoomKeyCode = nil
         zoomUsesShortcut = false
         zoomUsedDuringHold = false
         zoomDidDrag = false
+        resizeAxisLock = .unlocked
         path = []
         previousColor = nil
         previousWasTransparent = false
@@ -1562,6 +1673,31 @@ final class CanvasInput: NSView {
         pickDidSample = false
         clearLiveTip()
         updatePointer()
+    }
+
+    private func startPick(at p: CGPoint) {
+        gesture = .pick
+        updatePointer()
+        previousColor = studio.settings.color
+        previousWasTransparent = studio.isTransparentForeground
+        sampledColor = nil
+        pickDidSample = false
+        if !engine.doc.editingMask && studio.eyedropperSampleSource == .currentLayer && !engine.doc.isVisible(engine.doc.active) {
+            studio.note("当前图层已隐藏")
+        }
+        pick(p)
+    }
+
+    @discardableResult func cancelBrushResize() -> Bool {
+        guard gesture == .resizeBrush else { return false }
+        studio.applyInteractiveTipResize(size: resizeStartSize, hardness: resizeStartHardness)
+        studio.commitInteractiveTipResize()
+        gesture = .resizeReleased
+        resizeAxisLock = .unlocked
+        stage.hideTransientHUD()
+        updatePointer()
+        needsDisplay = true
+        return true
     }
 
     @discardableResult func cancelGradient() -> Bool {
@@ -1648,6 +1784,32 @@ final class CanvasInput: NSView {
             zoomDidDrag = true
             let delta = (v.x - press.x) + (v.y - press.y)
             stage.setZoom(zoomStartValue * exp(clamp(delta * 0.007, -6, 6)), at: zoomAnchor)
+        case .resizeBrush:
+            let dx = v.x - resizeAnchor.x
+            let dy = v.y - resizeAnchor.y
+            let canAdjustHardness = studio.shortcuts.resizeGestureAdjustsHardness && resizeStartHardness != nil
+            if resizeAxisLock == .unlocked {
+                guard hypot(dx, dy) >= 6 else { return }
+                resizeAxisLock = (canAdjustHardness && abs(dy) > abs(dx)) ? .vertical : .horizontal
+                updatePointer()
+            }
+            switch resizeAxisLock {
+            case .horizontal, .unlocked:
+                let minSize: CGFloat = studio.tool == .liquify ? LiquifyStroke.sizes.lowerBound : 1
+                let maxSize: CGFloat = studio.tool == .liquify ? LiquifyStroke.sizes.upperBound : 512
+                let raw = resizeStartSize + (dx * 2) / max(stage.zoom, 0.05)
+                let clamped = clamp(raw, minSize, maxSize)
+                let size = studio.tool == .liquify ? clamped.rounded() : (clamped * 10).rounded() / 10
+                studio.applyInteractiveTipResize(size: size, hardness: nil)
+                showBrushResizeHUD(size: size, hardness: nil)
+            case .vertical:
+                guard let startHardness = resizeStartHardness else { return }
+                // Up (negative dy in flipped coordinates) increases hardness; down decreases hardness.
+                let nextHardness = clamp(startHardness - dy / 120, 0, 1)
+                studio.applyInteractiveTipResize(size: studio.activeTipSize, hardness: nextHardness)
+                showBrushResizeHUD(size: nil, hardness: nextHardness)
+            }
+            needsDisplay = true
         case .willow:
             engine.willow?.append(p)
             stage.metal.needsDisplay = true
@@ -1741,6 +1903,13 @@ final class CanvasInput: NSView {
         case .zoomReleased:
             zoomDidDrag = false
             zoomUsesShortcut = false
+        case .resizeBrush:
+            stage.hideTransientHUD()
+            studio.commitInteractiveTipResize()
+            resizeAxisLock = .unlocked
+        case .resizeReleased:
+            stage.hideTransientHUD()
+            resizeAxisLock = .unlocked
         case .wander:
             stage.hideWandHUD()
             if let session = wandSession {
@@ -1795,64 +1964,88 @@ final class CanvasInput: NSView {
             stage.setScreenRotation(0, at: position(event))
         }
     }
-    override func keyDown(with e: NSEvent) {
-        let lower = e.charactersIgnoringModifiers?.lowercased()
-        let noCmdMods = e.modifierFlags.intersection([.command, .control, .option]).isEmpty
-        if lower == "r", noCmdMods {
-            if !e.isARepeat {
-                rotationKeyCode = e.keyCode
-                updatePointer()
-                needsDisplay = true
+    private func shouldCaptureGestureKey(_ code: UInt16, modifiers: ShortcutModifiers) -> Bool {
+        guard studio.shortcuts.isGestureTriggerKey(code) else { return false }
+        let gestureActions: [ShortcutAction] = [.gesturePan, .gestureRotate, .gestureRotateAlt, .gestureResizeBrush, .gestureEyedropper]
+        for action in gestureActions {
+            guard let trigger = studio.shortcuts.gestureTrigger(for: action), trigger.keyCode == code else { continue }
+            if trigger.modifiers.isSubset(of: modifiers) || modifiers.intersection([.command, .control]).isEmpty {
+                return true
             }
-            return
         }
-        if lower == "z", noCmdMods {
-            if !e.isARepeat && zoomKeyCode == nil && gesture == .idle {
-                zoomKeyCode = e.keyCode
-                zoomUsedDuringHold = false
-                updatePointer()
-                needsDisplay = true
+        return false
+    }
+
+    override func keyDown(with e: NSEvent) {
+        let mods = ShortcutModifiers(nsFlags: e.modifierFlags)
+        heldModifiers = mods
+        if let code = KeyCodeMap.resolvedKeyCode(from: e) {
+            if let springZoom = studio.shortcuts.springZoomKeyCode(),
+               code == springZoom,
+               mods.intersection([.command, .control, .option, .shift]).isEmpty
+            {
+                if !e.isARepeat && zoomKeyCode == nil && gesture == .idle {
+                    heldKeyCodes.insert(code)
+                    zoomKeyCode = code
+                    zoomUsedDuringHold = false
+                    updatePointer()
+                    needsDisplay = true
+                }
+                return
             }
-            return
+            if shouldCaptureGestureKey(code, modifiers: mods) {
+                if !e.isARepeat {
+                    heldKeyCodes.insert(code)
+                    updatePointer()
+                    needsDisplay = true
+                }
+                return
+            }
         }
         if !studio.key(e) { super.keyDown(with: e) }
     }
 
     override func keyUp(with e: NSEvent) {
-        if e.keyCode == rotationKeyCode {
-            releaseRotationShortcut()
-        } else if e.keyCode == zoomKeyCode {
+        heldModifiers = ShortcutModifiers(nsFlags: e.modifierFlags)
+        let code = KeyCodeMap.resolvedKeyCode(from: e) ?? e.keyCode
+        let wasHeld = heldKeyCodes.remove(code) != nil
+        if code == zoomKeyCode {
             releaseZoomShortcut(allowToolToggle: true)
-        } else if e.keyCode == 49 {
-            spaceHeld = false
+            return
+        }
+        if gesture == .rotate && rotationUsesShortcut && code == rotateTriggerKeyCode {
+            rotateTriggerKeyCode = nil
+            rotationUsesShortcut = false
+            finishRotationContact()
+            return
+        }
+        if wasHeld {
             updatePointer()
             needsDisplay = true
-        } else {
-            super.keyUp(with: e)
+            return
         }
+        super.keyUp(with: e)
     }
 
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
-        releaseRotationShortcut()
+        heldKeyCodes.removeAll()
+        heldModifiers = []
+        if gesture == .rotate && rotationUsesShortcut {
+            rotateTriggerKeyCode = nil
+            rotationUsesShortcut = false
+            finishRotationContact()
+        }
         releaseZoomShortcut(allowToolToggle: false)
+        updatePointer()
+        needsDisplay = true
         return true
     }
 
-    private func releaseRotationShortcut() {
-        guard rotationKeyCode != nil else { return }
-        rotationKeyCode = nil
-        if gesture == .rotate && rotationUsesShortcut {
-            finishRotationContact()
-        } else {
-            updatePointer()
-            needsDisplay = true
-        }
-    }
-
     private func releaseZoomShortcut(allowToolToggle: Bool) {
-        guard zoomKeyCode != nil else { return }
+        guard let code = zoomKeyCode else { return }
         zoomKeyCode = nil
+        heldKeyCodes.remove(code)
         let used = zoomUsedDuringHold
         zoomUsedDuringHold = false
         if gesture == .zoom && zoomUsesShortcut {
@@ -1997,8 +2190,49 @@ final class CanvasInput: NSView {
                 s.stroke()
             }
         }
-        guard let p = hover, !spaceHeld, rotationKeyCode == nil, zoomKeyCode == nil,
+        if gesture == .resizeBrush {
+            let tool = studio.tool
+            let settings = studio.strokeSettings(for: tool)
+            let diameter = studio.activeTipSize
+            let radius = diameter * stage.zoom / 2
+            let isErasing = tool == .eraser || (tool == .brush && studio.isTransparentForeground)
+            let tipPath = buildTipPath(at: resizeAnchor, tool: tool, settings: settings, diameter: diameter)
+
+            if radius >= 3.5 {
+                let hardness = CGFloat(studio.activeTipHardness ?? 1)
+                let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+                let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+                let tint: NSColor = isErasing ? .systemRed : .controlAccentColor
+                NSGraphicsContext.saveGraphicsState()
+                tipPath.addClip()
+                if reduceTransparency || !tool.isBrushStroke {
+                    tint.withAlphaComponent(highContrast ? 0.28 : 0.18).setFill()
+                    tipPath.fill()
+                } else {
+                    let centerAlpha: CGFloat = highContrast ? 0.42 : 0.30
+                    let shoulderAlpha: CGFloat = highContrast ? 0.34 : 0.24
+                    let innerStop = clamp(hardness * 0.88, 0.05, 0.94)
+                    if let grad = NSGradient(
+                        colors: [
+                            tint.withAlphaComponent(centerAlpha),
+                            tint.withAlphaComponent(shoulderAlpha),
+                            tint.withAlphaComponent(0.02),
+                        ],
+                        atLocations: [0, innerStop, 1],
+                        colorSpace: .sRGB
+                    ) {
+                        let b = tipPath.bounds
+                        grad.draw(fromCenter: resizeAnchor, radius: 0, toCenter: resizeAnchor, radius: max(b.width, b.height) * 0.5, options: [])
+                    }
+                }
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            strokeTipPath(tipPath, center: resizeAnchor, radius: radius, isErasing: isErasing)
+            return
+        }
+        guard let p = hover,
             gesture != .rotate, gesture != .rotateReleased, gesture != .zoom, gesture != .zoomReleased,
+            gesture != .resizeReleased,
             engine.doc.bounds.contains(stage.docPoint(p))
         else { return }
         if gesture == .pick, let prior = previousColor {
@@ -2053,52 +2287,61 @@ final class CanvasInput: NSView {
             let diameter = tool == .liquify ? liquifyDiameter : settings.size
             let radius = diameter * stage.zoom / 2
             let isErasing = tool == .eraser || (tool == .brush && studio.isTransparentForeground)
+            let tipPath = buildTipPath(at: p, tool: tool, settings: settings, diameter: diameter)
+            strokeTipPath(tipPath, center: p, radius: radius, isErasing: isErasing)
+        }
+    }
+
+    private func buildTipPath(at center: CGPoint, tool: Tool, settings: BrushSettings, diameter: CGFloat) -> NSBezierPath {
+        let radius = diameter * stage.zoom / 2
+        if tool.isBrushStroke {
+            let prof = settings.strokeProfile(for: tool)
+            let brush = settings.brush
+            let scale = prof.tipScale(for: brush, pressure: lastSample?.pressure ?? 1, tilt: hoverTilt)
+            let rx = max(2, radius * CGFloat(scale.width))
+            let ry = max(1.5, rx * CGFloat(scale.aspect))
+            let rect = CGRect(x: -rx, y: -ry, width: rx * 2, height: ry * 2)
             let tipPath: NSBezierPath
-            if tool.isBrushStroke {
-                let prof = settings.strokeProfile(for: tool)
-                let brush = settings.brush
-                let scale = prof.tipScale(for: brush, pressure: lastSample?.pressure ?? 1, tilt: hoverTilt)
-                let rx = max(2, radius * CGFloat(scale.width))
-                let ry = max(1.5, rx * CGFloat(scale.aspect))
-                let rect = CGRect(x: -rx, y: -ry, width: rx * 2, height: ry * 2)
-                switch prof.tipShape {
-                case .flat:
-                    let cr = min(rx, ry) * 0.28
-                    tipPath = NSBezierPath(roundedRect: rect, xRadius: cr, yRadius: cr)
-                case .bristle:
-                    tipPath = NSBezierPath(roundedRect: rect, xRadius: rx * 0.53, yRadius: ry * 0.53)
-                case .obtuseTriangle:
-                    tipPath = BrushTipShape.obtuseTriangleOutline(radius: rx, aspect: ry / rx)
-                case .round, .grain:
-                    tipPath = NSBezierPath(ovalIn: rect)
-                }
-                let sx: CGFloat = stage.flippedH ? -1 : 1
-                let sy: CGFloat = stage.flippedV ? -1 : 1
-                let c = cos(stage.rotation)
-                let s = sin(stage.rotation)
-                let unitDocToView = AffineTransform(m11: sx * c, m12: sy * s, m21: -sx * s, m22: sy * c, tX: 0, tY: 0)
-                let direction = prof.tiltDirection(hoverTilt, for: brush) ?? (prof.followDirection ? sampler?.lastAngle ?? 0 : 0)
-                tipPath.transform(using: AffineTransform(rotationByRadians: CGFloat(direction) + CGFloat(prof.angle) * .pi / 180))
-                tipPath.transform(using: unitDocToView)
-                tipPath.transform(using: AffineTransform(translationByX: p.x, byY: p.y))
-            } else {
-                let rx = max(2, radius)
-                tipPath = NSBezierPath(ovalIn: CGRect(x: p.x - rx, y: p.y - rx, width: rx * 2, height: rx * 2))
+            switch prof.tipShape {
+            case .flat:
+                let cr = min(rx, ry) * 0.28
+                tipPath = NSBezierPath(roundedRect: rect, xRadius: cr, yRadius: cr)
+            case .bristle:
+                tipPath = NSBezierPath(roundedRect: rect, xRadius: rx * 0.53, yRadius: ry * 0.53)
+            case .obtuseTriangle:
+                tipPath = BrushTipShape.obtuseTriangleOutline(radius: rx, aspect: ry / rx)
+            case .round, .grain:
+                tipPath = NSBezierPath(ovalIn: rect)
             }
-            if isErasing && radius >= 6 {
-                tipPath.setLineDash([5, 3], count: 2, phase: 0)
-            }
-            NSColor.black.withAlphaComponent(0.57).setStroke()
-            tipPath.lineWidth = 2
-            tipPath.stroke()
-            NSColor.white.withAlphaComponent(0.92).setStroke()
-            tipPath.lineWidth = 0.85
-            tipPath.stroke()
-            if isErasing && radius < 6 {
-                let dot = NSBezierPath(ovalIn: CGRect(x: p.x - 1.5, y: p.y - 1.5, width: 3, height: 3))
-                Theme.accent.setFill()
-                dot.fill()
-            }
+            let sx: CGFloat = stage.flippedH ? -1 : 1
+            let sy: CGFloat = stage.flippedV ? -1 : 1
+            let c = cos(stage.rotation)
+            let s = sin(stage.rotation)
+            let unitDocToView = AffineTransform(m11: sx * c, m12: sy * s, m21: -sx * s, m22: sy * c, tX: 0, tY: 0)
+            let direction = prof.tiltDirection(hoverTilt, for: brush) ?? (prof.followDirection ? sampler?.lastAngle ?? 0 : 0)
+            tipPath.transform(using: AffineTransform(rotationByRadians: CGFloat(direction) + CGFloat(prof.angle) * .pi / 180))
+            tipPath.transform(using: unitDocToView)
+            tipPath.transform(using: AffineTransform(translationByX: center.x, byY: center.y))
+            return tipPath
+        }
+        let rx = max(2, radius)
+        return NSBezierPath(ovalIn: CGRect(x: center.x - rx, y: center.y - rx, width: rx * 2, height: rx * 2))
+    }
+
+    private func strokeTipPath(_ tipPath: NSBezierPath, center: CGPoint, radius: CGFloat, isErasing: Bool) {
+        if isErasing && radius >= 6 {
+            tipPath.setLineDash([5, 3], count: 2, phase: 0)
+        }
+        NSColor.black.withAlphaComponent(0.57).setStroke()
+        tipPath.lineWidth = 2
+        tipPath.stroke()
+        NSColor.white.withAlphaComponent(0.92).setStroke()
+        tipPath.lineWidth = 0.85
+        tipPath.stroke()
+        if isErasing && radius < 6 {
+            let dot = NSBezierPath(ovalIn: CGRect(x: center.x - 1.5, y: center.y - 1.5, width: 3, height: 3))
+            Theme.accent.setFill()
+            dot.fill()
         }
     }
 }
