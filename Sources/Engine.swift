@@ -32,7 +32,7 @@ final class HistoryEntry {
     }
 }
 final class Stroke {
-    let before: Snapshot, settings: BrushSettings, tool: Tool, id: UUID
+    let before: Snapshot, settings: BrushSettings, tool: Tool, isErasing: Bool, id: UUID
     var onMask: Bool { before.doc.editingMask }
     let profile: BrushProfile
     let grainSeed: UInt32?
@@ -43,18 +43,19 @@ final class Stroke {
     var coverage: [TileKey: MTLTexture] = [:]
     var smudgeTiles: [TileKey: MTLTexture] = [:]
     var touched = Set<TileKey>()
-    init(_ doc: Painting, _ mask: PixelMask?, _ s: BrushSettings, _ t: Tool, grainSeed: UInt32?) {
+    init(_ doc: Painting, _ mask: PixelMask?, _ s: BrushSettings, _ t: Tool, erasing: Bool? = nil, grainSeed: UInt32?) {
         before = Snapshot(doc: doc, mask: mask)
         settings = s
         tool = t
+        isErasing = erasing ?? (t == .eraser)
         id = doc.active
         profile = s.strokeProfile(for: t)
-        let usesTexture = (t == .brush && (profile.tipShape == .grain || profile.tipShape == .bristle))
+        let usesTexture = (t.isBrushStroke && (profile.tipShape == .grain || profile.tipShape == .bristle))
             || (t == .smudge && s.smudgeDither)
         self.grainSeed = usesTexture ? (grainSeed ?? .random(in: .min ... .max)) : nil
     }
     func applyTexturePhases(to dabs: inout [Dab]) {
-        guard tool == .brush, let grainSeed else { return }
+        guard tool.isBrushStroke, let grainSeed else { return }
         // Advance before tile culling so both textures stay coherent across tile and input batches.
         if profile.tipShape == .bristle {
             for index in dabs.indices {
@@ -78,7 +79,7 @@ final class Stroke {
         }
     }
     func previewTexturePhases(for dabs: [Dab]) -> [Dab] {
-        guard tool == .brush, let grainSeed else { return dabs }
+        guard tool.isBrushStroke, let grainSeed else { return dabs }
         var preview = dabs
         if profile.tipShape == .bristle {
             var previous = previousBristleDab
@@ -361,24 +362,25 @@ final class Engine {
             onMessage?("无法恢复重做记录：" + error.localizedDescription)
         }
     }
-    @discardableResult func beginStroke(_ settings: BrushSettings, _ tool: Tool, grainSeed: UInt32? = nil) -> Bool {
+    @discardableResult func beginStroke(_ settings: BrushSettings, _ tool: Tool, erasing: Bool? = nil, grainSeed: UInt32? = nil) -> Bool {
         opacityBackdrop = nil
         guard floating == nil, let layer = doc.layers[doc.active], (layer.info.kind == .paint || doc.editingMask), doc.isVisible(doc.active)
         else {
             onMessage?("请选择可见的绘画图层")
             return false
         }
-        if !doc.editingMask && layer.info.alphaLock && tool == .eraser {
+        let isErasing = (tool == .eraser) || (erasing ?? false)
+        if !doc.editingMask && layer.info.alphaLock && isErasing {
             onMessage?("图层已锁定透明像素")
             return false
         }
         var ink = settings
         if doc.editingMask {
-            ink.color = tool == .eraser ? InkColor(hex: 0) : ink.color.grayscale
+            ink.color = isErasing ? InkColor(hex: 0) : ink.color.grayscale
             ink.pigment = false
             ink.smudgeDither = false
         }
-        stroke = Stroke(doc, mask, ink, tool, grainSeed: grainSeed)
+        stroke = Stroke(doc, mask, ink, tool, erasing: isErasing, grainSeed: grainSeed)
         return true
     }
     func endStroke() {
@@ -392,7 +394,8 @@ final class Engine {
         stroke = nil
         if !s.touched.isEmpty {
             doc.layers[s.id]!.contentID = UUID()
-            record(s.before, (s.onMask ? "蒙版" : "") + s.tool.title, cost: s.touched.count * tileBytes)
+            let action = (s.isErasing && s.tool == .brush) ? "透明色擦除" : s.tool.title
+            record(s.before, (s.onMask ? "蒙版" : "") + action, cost: s.touched.count * tileBytes)
             onState?()
         }
         if hadPrediction { onCanvas?() }
@@ -578,7 +581,7 @@ final class Engine {
                     let reach = keys(in: box.insetBy(dx: -smudgeMargin, dy: -smudgeMargin), canvas: doc.bounds)
                     if !reach.contains(where: { doc.layers[s.id]?.tiles[$0] != nil }) { continue }
                 }
-            } else if (lock || s.tool == .eraser) && old == nil {
+            } else if (lock || s.isErasing) && old == nil {
                 continue
             }
             let layerTile = prepare(s, key, cb)
@@ -592,8 +595,8 @@ final class Engine {
             if isSmudge { smudgeRegions[key] = smudgeRegions[key, default: .null].union(r) }
             var area = RegionGPU(r, origin: key, scratch: scratchOrigin)
             let grain = s.profile.grain
-            let pressureOpacity = (s.tool == .brush || s.tool == .eraser) && s.profile.pressureOpacityEnabled
-            let flags = PaintGPU.flags(alphaLocked: lock, erasing: !s.onMask && s.tool == .eraser, pigment: s.settings.pigment)
+            let pressureOpacity = s.tool.isBrushStroke && s.profile.pressureOpacityEnabled
+            let flags = PaintGPU.flags(alphaLocked: lock, erasing: !s.onMask && s.isErasing, pigment: !s.isErasing && s.settings.pigment)
                 | (pressureOpacity ? 8 : 0)
             var params = PaintGPU(
                 color: isSmudge ? scratchExtent : s.settings.color.vec,
@@ -897,8 +900,16 @@ final class Engine {
             progress?.completedUnitCount = Int64(y + rows)
         }
     }
-    func sample(_ point: CGPoint) -> InkColor? {
+    func sample(_ point: CGPoint, source: EyedropperSampleSource = .allLayers) -> InkColor? {
         guard doc.bounds.contains(point) else { return nil }
+        switch source {
+        case .allLayers:
+            return sampleAllLayers(point)
+        case .currentLayer:
+            return sampleCurrentLayer(point)
+        }
+    }
+    private func sampleAllLayers(_ point: CGPoint) -> InkColor? {
         let x = Int(point.x), y = Int(point.y)
         let key = TileKey(x: x / tileSide, y: y / tileSide)
         let cb = gpu.command()
@@ -916,11 +927,77 @@ final class Engine {
             dirty.insert(key)
             return nil
         }
+        return unpremultipliedColor(from: tile, x: x % tileSide, y: y % tileSide)
+    }
+    private func sampleCurrentLayer(_ point: CGPoint) -> InkColor? {
+        let id = doc.active
+        guard let layer = doc.layers[id], doc.isVisible(id), layer.info.opacity > 0 else { return nil }
+        let x = Int(point.x), y = Int(point.y)
+        let key = TileKey(x: x / tileSide, y: y / tileSide)
+        let lx = x % tileSide, ly = y % tileSide
+
+        var syncedGPU = false
+        if let layerMask = layer.layerMask, layerMask.enabled {
+            let maskValue: UInt8
+            if let maskTile = layerMask.tiles[key] {
+                do {
+                    try gpu.syncChecked()
+                    syncedGPU = true
+                } catch {
+                    return nil
+                }
+                var rgba: UInt32 = 0
+                maskTile.getBytes(&rgba, bytesPerRow: 4, from: MTLRegionMake2D(lx, ly, 1, 1), mipmapLevel: 0)
+                maskValue = UInt8(truncatingIfNeeded: rgba)
+            } else {
+                maskValue = layerMask.background
+            }
+            guard maskValue > 0 else { return nil }
+        }
+
+        switch layer.info.kind {
+        case .paper:
+            return InkColor(1, 1, 1)
+        case .paint:
+            if let f = floating, f.id == id, !f.transform.isIdentity, f.affectedKeys.contains(key) {
+                let cb = gpu.command()
+                guard let tile = transformedTile(id, key, cb) else { return nil }
+                do {
+                    try gpu.commitAndWait(cb, label: "当前图层吸管取色")
+                } catch {
+                    return nil
+                }
+                return unpremultipliedColor(from: tile, x: lx, y: ly)
+            }
+            guard let tile = layer.tiles[key] else { return nil }
+            if !syncedGPU {
+                do {
+                    try gpu.syncChecked()
+                } catch {
+                    return nil
+                }
+            }
+            return unpremultipliedColor(from: tile, x: lx, y: ly)
+        case .group:
+            let cb = gpu.command()
+            let dst = gpu.texture()
+            gpu.fill(dst, .zero, cb)
+            scratchIndex = 0
+            compose(layer.info.children, key, cb, into: dst)
+            do {
+                try gpu.commitAndWait(cb, label: "当前图层组吸管取色")
+            } catch {
+                return nil
+            }
+            return unpremultipliedColor(from: dst, x: lx, y: ly)
+        }
+    }
+    private func unpremultipliedColor(from tile: MTLTexture, x: Int, y: Int) -> InkColor? {
         var c = (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
-        tile.getBytes(&c, bytesPerRow: 4, from: MTLRegionMake2D(x % tileSide, y % tileSide, 1, 1), mipmapLevel: 0)
+        tile.getBytes(&c, bytesPerRow: 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
         guard c.3 > 0 else { return nil }
         let a = Float(c.3)
-        return InkColor(Float(c.0) / a, Float(c.1) / a, Float(c.2) / a)
+        return InkColor(clamp(Float(c.0) / a, 0, 1), clamp(Float(c.1) / a, 0, 1), clamp(Float(c.2) / a, 0, 1))
     }
     func wandSourceReader(sampleAllLayers: Bool) -> () throws -> [UInt8] {
         // A selection worker only reads frozen layer versions. Its scratch and composite targets

@@ -2770,6 +2770,10 @@ func runVerification() throws {
         _ = try runRecoveryVerification(gpu)
         return
     }
+    if CommandLine.arguments.contains("--eraser") {
+        try verifyEraserAndEyedropper(gpu)
+        return
+    }
     if CommandLine.arguments.contains("--workspace") {
         try verifyPanelWorkspace(gpu)
         return
@@ -2876,6 +2880,7 @@ func runVerification() throws {
     try verifyPlaceImageAsLayer(gpu)
     try verifyReferenceSnapshot()
     try verifyStrokeOptimization(gpu)
+    try verifyEraserAndEyedropperCore(gpu)
     try testPaint(gpu, &c)
     try testBrushCatalog(&c)
     try testSketchBrushPresets(gpu, &c)
@@ -2910,6 +2915,7 @@ func runVerification() throws {
         try verifyWillowControls(gpu)
         try verifyLayerAndReferenceControls(gpu)
         try verifyStrokeOptimizationUI(gpu)
+        try verifyEraserAndEyedropperUI(gpu)
         try verifyWindow(gpu)
     }
 }

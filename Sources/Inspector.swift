@@ -447,8 +447,8 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
     private var bottomReturn: ActionButton!
     private var topKind: StudioPanel? {
         if tabControl.selectedSegment == 0 { return .color }
-        if tabControl.selectedSegment == 2 && studio.tool == .brush { return .strokeOptimization }
-        return studio.tool == .brush ? .parameters : nil
+        if tabControl.selectedSegment == 2 && studio.tool.isBrushStroke { return .strokeOptimization }
+        return studio.tool.isBrushStroke ? .parameters : nil
     }
     private var lowerKind: StudioPanel { studio.workspaceState.showsLibrary ? .library : .layers }
 
@@ -796,7 +796,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         let tool = studio.tool
         let labels: [String]
         switch tool {
-        case .brush: labels = ["颜色", "笔刷设置", "笔迹优化"]
+        case .brush, .eraser: labels = ["颜色", "笔刷设置", "笔迹优化"]
         case .gradient, .smudge, .wand: labels = ["颜色", tool.title]
         default: labels = ["颜色"]
         }
@@ -882,7 +882,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
         brushScroll.isHidden = parameterBody.isHidden
         strokeOptScroll.isHidden = strokeOptBody.isHidden
         gradientScroll.isHidden = !isTool || tool != .gradient
-        toolScroll.isHidden = !isTool || tool == .brush || tool == .gradient
+        toolScroll.isHidden = !isTool || tool.isBrushStroke || tool == .gradient
         topGrip.isHidden = topKind == nil
         sectionHeaderView.needsLayout = true
         topReturn.isHidden = topKind.flatMap { floating[$0] } == nil
@@ -896,7 +896,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
     func refreshBrushPreview() {
         guard !brushHeader.isHidden else { return }
         var current = studio.settings
-        if studio.tool != .brush { current.size = studio.sizes[current.brush] ?? current.brush.defaultSize }
+        studio.activeBrushRecipe.apply(to: &current)
         let settings = current
         let key = BrushPreviewKey(settings, height: 34)
         guard miniPreviewKey != key else { return }
@@ -916,7 +916,7 @@ final class Inspector: Plane, NSSplitViewDelegate, NSMenuDelegate {
     }
 
     func syncBrushParams() {
-        presetName.stringValue = studio.selectedPreset.title
+        presetName.stringValue = (studio.tool == .eraser ? "橡皮 · " : "") + studio.activeBrushPreset.title
         library.syncSelection()
         refreshBrushPreview()
         let oldHeight = brushParamsView.intrinsicContentSize.height

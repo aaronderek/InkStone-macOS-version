@@ -36,7 +36,7 @@ extension Engine {
         _ dabs: [Dab], expiresIn duration: TimeInterval,
         now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
-        guard let s = stroke, s.tool == .brush, !dabs.isEmpty, duration > 0 else {
+        guard let s = stroke, s.tool.isBrushStroke, !dabs.isEmpty, duration > 0 else {
             clearPrediction()
             return
         }
@@ -67,7 +67,7 @@ extension Engine {
             }
             return [:]
         }
-        guard let s = stroke, s.tool == .brush, !prediction.dabs.isEmpty else {
+        guard let s = stroke, s.tool.isBrushStroke, !prediction.dabs.isEmpty else {
             prediction.clear()
             return [:]
         }
@@ -86,7 +86,7 @@ extension Engine {
         let lock = s.onMask || s.before.doc.layers[s.id]!.info.alphaLock
         let grain = s.profile.grain
         let pressureOpacity = s.profile.pressureOpacityEnabled
-        let flags = PaintGPU.flags(alphaLocked: lock, erasing: false, pigment: s.settings.pigment)
+        let flags = PaintGPU.flags(alphaLocked: lock, erasing: !s.onMask && s.isErasing, pigment: !s.isErasing && s.settings.pigment)
             | (pressureOpacity ? 8 : 0)
 
         var rendered: [TileKey: MTLTexture] = [:]
@@ -103,7 +103,7 @@ extension Engine {
             guard !box.isNull, !box.isEmpty, !local.isEmpty else { continue }
 
             let old = s.before.doc.layers[s.id]?[s.onMask, key]
-            if lock && old == nil { continue }
+            if (lock || s.isErasing) && old == nil { continue }
 
             if prediction.scratch == nil {
                 prediction.scratch = StrokePredictionState.Scratch(

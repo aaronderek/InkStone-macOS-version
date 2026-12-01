@@ -138,6 +138,11 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     let table: NSOutlineView
     private let scroll = NSScrollView()
     private let empty = Theme.label("", 12, .regular, color: .secondaryLabelColor)
+    private let eraserBanner = Plane()
+    private let eraserBannerIcon = NSImageView()
+    private let eraserBannerLabel = Theme.label("为橡皮擦选择笔刷", 11, .medium, color: Theme.secondary)
+    private var eraserSyncButton: ActionButton!
+    private let eraserBannerLine = Plane(Theme.line)
     private let footerLine = Plane(Theme.line)
     private var saveButton: ActionButton!
     private var manage: ActionButton!
@@ -155,8 +160,13 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     private var displayedSelection = ""
     private var displayedQuery = ""
     private let listTop: CGFloat = 4
+    private let eraserBannerHeight: CGFloat = 28
     private let footerHeight: CGFloat = 38
     private let folderHeight: CGFloat = 30
+
+    private var effectiveListTop: CGFloat {
+        studio.tool == .eraser ? (eraserBannerHeight + 4) : listTop
+    }
 
     private var presets: [BrushPreset] { BrushCatalog.factory + studio.presetStore.presets }
 
@@ -170,7 +180,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
 
     var preferredFloatingHeight: CGFloat {
         let contentHeight = table.numberOfRows > 0 ? table.rect(ofRow: table.numberOfRows - 1).maxY : 0
-        return listTop + clamp(contentHeight, 130, 370) + footerHeight
+        return effectiveListTop + clamp(contentHeight, 130, 370) + footerHeight
     }
 
     init(_ studio: Studio) {
@@ -221,9 +231,22 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         scroll.scrollerStyle = .overlay
         scroll.documentView = table
         empty.alignment = .center
+        eraserBannerIcon.image = symbol("eraser.fill", 11, weight: .semibold)
+        eraserBannerIcon.contentTintColor = Theme.accent
+        eraserBannerIcon.setAccessibilityElement(false)
+        eraserBannerLabel.usesSingleLineMode = true
+        eraserSyncButton = ActionButton("arrow.triangle.2.circlepath", "同步画笔", tip: "将当前画笔预设和参数同步为橡皮擦") { [weak self] in
+            self?.studio.syncEraserToCurrentBrush()
+        }
+        eraserBanner.addSubview(eraserBannerIcon)
+        eraserBanner.addSubview(eraserBannerLabel)
+        eraserBanner.addSubview(eraserSyncButton)
+        eraserBanner.addSubview(eraserBannerLine)
+        eraserBanner.isHidden = studio.tool != .eraser
+
         saveButton = ActionButton("plus", "存为新笔刷", tip: "保存当前画笔及其参数") { [weak self] in self?.namePreset() }
         manage = ActionButton("ellipsis", tip: "管理自定笔刷") { [weak self] in self?.showManageMenu() }
-        for view in [scroll, empty, footerLine, saveButton!, manage!, searchControl] as [NSView] { addSubview(view) }
+        for view in [eraserBanner, scroll, empty, footerLine, saveButton!, manage!, searchControl] as [NSView] { addSubview(view) }
         searchControl.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             searchControl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
@@ -236,8 +259,19 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     override func layout() {
         super.layout()
         let w = bounds.width, h = bounds.height
-        scroll.frame = CGRect(x: 8, y: listTop, width: max(60, w - 16), height: max(1, h - listTop - footerHeight))
-        empty.frame = CGRect(x: 8, y: listTop + 11, width: w - 16, height: 20)
+        let showBanner = studio.tool == .eraser
+        eraserBanner.isHidden = !showBanner
+        if showBanner {
+            eraserBanner.frame = CGRect(x: 0, y: 0, width: w, height: eraserBannerHeight)
+            eraserBannerIcon.frame = CGRect(x: 12, y: 7, width: 14, height: 14)
+            let syncW: CGFloat = 78
+            eraserSyncButton.frame = CGRect(x: max(28, w - syncW - 8), y: 2, width: syncW, height: 23)
+            eraserBannerLabel.frame = CGRect(x: 30, y: 6, width: max(20, eraserSyncButton.frame.minX - 34), height: 16)
+            eraserBannerLine.frame = CGRect(x: 0, y: eraserBannerHeight - 1, width: w, height: 1)
+        }
+        let top = effectiveListTop
+        scroll.frame = CGRect(x: 8, y: top, width: max(60, w - 16), height: max(1, h - top - footerHeight))
+        empty.frame = CGRect(x: 8, y: top + 11, width: w - 16, height: 20)
         footerLine.frame = CGRect(x: 0, y: h - 36, width: w, height: 1)
         let compactActions = !search.isHidden && w < 320
         let imagePosition: NSControl.ImagePosition = compactActions ? .imageOnly : .imageLeading
@@ -321,7 +355,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         }
 
         if clearingSearch {
-            revealAncestors(of: studio.selectedPreset)
+            revealAncestors(of: studio.activeBrushPreset)
         }
 
         let groupsExpanded = expandedGroups
@@ -383,7 +417,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
             }
         }
         syncSelection(force: true)
-        if clearingSearch, let targetRow = row(forPresetID: studio.workspaceState.currentBrush) {
+        if clearingSearch, let targetRow = row(forPresetID: studio.activeBrushPreset.id) {
             table.scrollRowToVisible(targetRow)
         }
         updating = false
@@ -531,7 +565,12 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     }
 
     func syncSelection(force: Bool = false) {
-        let id = studio.workspaceState.currentBrush
+        let shouldShowBanner = studio.tool == .eraser
+        if eraserBanner.isHidden == shouldShowBanner {
+            eraserBanner.isHidden = !shouldShowBanner
+            needsLayout = true
+        }
+        let id = studio.activeBrushPreset.id
         guard force || displayedSelection != id else { return }
         displayedSelection = id
         let wasUpdating = updating
@@ -650,7 +689,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         cell.representedPresetID = preset.id
         cell.representedPreviewKey = key
         cell.nameLabel.stringValue = preset.title
-        cell.mark.isHidden = preset.id != studio.workspaceState.currentBrush
+        cell.mark.isHidden = preset.id != studio.activeBrushPreset.id
         if let folder = preset.folderPath, !displayedQuery.isEmpty {
             cell.toolTip = "\(preset.title) · \(folder) · \(Int(preset.recipe.size)) px"
         } else {
@@ -752,7 +791,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
         case let .customFolder(path, _):
             toggleCustomFolder(path)
         case let .preset(preset):
-            if studio.tool != .brush {
+            if !studio.tool.isBrushStroke {
                 studio.selectPreset(preset)
             }
         case .empty:
@@ -792,7 +831,7 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
             studio.item(menu, "重命名文件夹…") { [weak self] in self?.promptRenameFolder(folderPath) }
             studio.item(menu, "删除文件夹…") { [weak self] in self?.confirmDeleteFolder(folderPath) }
         } else {
-            let preset = studio.selectedPreset
+            let preset = studio.activeBrushPreset
             if preset.group == .custom {
                 menu.addItem(.separator())
                 studio.item(menu, "重命名…") { [weak self] in self?.namePreset(renaming: preset) }
@@ -806,10 +845,10 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
     // MARK: - Preset & Folder CRUD Sheets
 
     private func namePreset(renaming preset: BrushPreset? = nil) {
-        let recipe = studio.currentBrushRecipe
+        let recipe = studio.activeBrushRecipe
         let alert = NSAlert()
         alert.messageText = preset == nil ? "存为新笔刷" : "重命名笔刷"
-        let field = NSTextField(string: preset?.title ?? studio.selectedPreset.title + " 副本")
+        let field = NSTextField(string: preset?.title ?? studio.activeBrushPreset.title + " 副本")
         field.frame.size = CGSize(width: 244, height: 24)
         field.setAccessibilityLabel("笔刷名称")
         alert.accessoryView = field
@@ -957,10 +996,25 @@ final class BrushLibraryView: Plane, NSOutlineViewDataSource, NSOutlineViewDeleg
             guard result == .alertSecondButtonReturn, let self else { return }
             do {
                 try self.studio.presetStore.remove(id: preset.id)
-                if self.studio.workspaceState.currentBrush == preset.id {
-                    self.studio.selectPreset(BrushCatalog.factoryPreset(for: preset.recipe.brush))
-                }
+                let fallback = BrushCatalog.factoryPreset(for: preset.recipe.brush)
+                let wasBrush = self.studio.workspaceState.currentBrush == preset.id
+                let wasEraser = self.studio.workspaceState.currentEraserBrush == preset.id
                 self.studio.workspaceState.edits.removeValue(forKey: preset.id)
+                self.studio.workspaceState.eraserEdits?.removeValue(forKey: preset.id)
+                if wasBrush {
+                    if self.studio.tool == .brush {
+                        self.studio.selectPreset(fallback)
+                    } else {
+                        self.studio.workspaceState.currentBrush = fallback.id
+                    }
+                }
+                if wasEraser {
+                    if self.studio.tool == .eraser {
+                        self.studio.selectPreset(BrushCatalog.factoryPreset(for: .hard))
+                    } else {
+                        self.studio.workspaceState.currentEraserBrush = BrushCatalog.factoryPreset(for: .hard).id
+                    }
+                }
                 self.reload()
             } catch { self.studio.alert(error) }
         }

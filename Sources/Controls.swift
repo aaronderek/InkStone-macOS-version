@@ -108,6 +108,58 @@ enum Theme {
     }
 
     static var textColor: NSColor { text }
+
+    static func drawTransparencyCheckerboard(
+        in rect: CGRect,
+        clipPath: NSBezierPath? = nil,
+        cellSize: CGFloat = 4.5,
+        appearance: NSAppearance? = nil
+    ) {
+        guard rect.width > 0, rect.height > 0, cellSize > 0 else { return }
+        let effective = appearance ?? NSAppearance.currentDrawing()
+        let match = effective.bestMatch(from: [
+            .accessibilityHighContrastDarkAqua, .accessibilityHighContrastAqua, .darkAqua, .aqua,
+        ])
+        let lightCell: NSColor
+        let darkCell: NSColor
+        switch match {
+        case .accessibilityHighContrastDarkAqua:
+            lightCell = InkColor(hex: 0x4E525A).ns
+            darkCell = InkColor(hex: 0x1D1F22).ns
+        case .accessibilityHighContrastAqua:
+            lightCell = InkColor(hex: 0xFFFFFF).ns
+            darkCell = InkColor(hex: 0xAEB3BC).ns
+        case .darkAqua:
+            lightCell = InkColor(hex: 0x3B3E44).ns
+            darkCell = InkColor(hex: 0x26282C).ns
+        default:
+            lightCell = InkColor(hex: 0xFFFFFF).ns
+            darkCell = InkColor(hex: 0xD4D7DC).ns
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        if let clipPath {
+            clipPath.addClip()
+        } else {
+            NSBezierPath(rect: rect).addClip()
+        }
+        lightCell.setFill()
+        rect.fill()
+        darkCell.setFill()
+        let cols = Int(ceil(rect.width / cellSize))
+        let rows = Int(ceil(rect.height / cellSize))
+        for row in 0..<rows {
+            for col in 0..<cols where (row + col) % 2 == 1 {
+                CGRect(
+                    x: rect.minX + CGFloat(col) * cellSize,
+                    y: rect.minY + CGFloat(row) * cellSize,
+                    width: cellSize,
+                    height: cellSize
+                ).fill()
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
 }
 
 class Plane: NSView {

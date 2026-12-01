@@ -22,10 +22,33 @@ enum GradientPreset: String, CaseIterable {
     case violet = "暮紫"
     case amber = "琥珀"
 
-    func stops(foreground: InkColor, background: InkColor) -> [GradientStop] {
+    func stops(
+        foreground: InkColor,
+        background: InkColor,
+        foregroundTransparent: Bool = false,
+        backgroundTransparent: Bool = false
+    ) -> [GradientStop] {
         let colors: [Int]
         switch self {
         case .colors:
+            if foregroundTransparent && backgroundTransparent {
+                return [
+                    GradientStop(position: 0, color: foreground, opacity: 0),
+                    GradientStop(position: 1, color: background, opacity: 0),
+                ]
+            }
+            if foregroundTransparent {
+                return [
+                    GradientStop(position: 0, color: background, opacity: 0),
+                    GradientStop(position: 1, color: background, opacity: 1),
+                ]
+            }
+            if backgroundTransparent {
+                return [
+                    GradientStop(position: 0, color: foreground, opacity: 1),
+                    GradientStop(position: 1, color: foreground, opacity: 0),
+                ]
+            }
             return [GradientStop(position: 0, color: foreground), GradientStop(position: 1, color: background)]
         case .transparent:
             return [GradientStop(position: 0, color: foreground), GradientStop(position: 1, color: foreground, opacity: 0)]

@@ -161,6 +161,7 @@ enum Tool: String, CaseIterable {
     case brush, smudge, eraser, willow, bucket, gradient, picker, lasso, wand, move, liquify, transform, hand, zoom
     static var railTools: [Tool] { allCases.filter { $0 != .gradient } }
     var isFillTool: Bool { self == .bucket || self == .gradient }
+    var isBrushStroke: Bool { self == .brush || self == .eraser }
     var hasSelectionCommands: Bool { self == .lasso || self == .wand }
     var title: String {
         switch self {
@@ -232,6 +233,22 @@ enum Tool: String, CaseIterable {
         case .transform: return "⌘T"
         case .hand: return "H"
         case .zoom: return "Z"
+        }
+    }
+}
+enum TransparentSlot: String, Codable, Equatable {
+    case none
+    case foreground
+    case background
+}
+enum EyedropperSampleSource: String, Codable, CaseIterable, Equatable {
+    case allLayers
+    case currentLayer
+
+    var title: String {
+        switch self {
+        case .allLayers: return "所有图层"
+        case .currentLayer: return "当前图层"
         }
     }
 }
@@ -471,10 +488,15 @@ struct EraserSettings: Codable, Equatable {
         profile.pressureSizeEnabled = pressureSizeEnabled
         profile.pressureOpacityEnabled = pressureOpacityEnabled
         var result = settings
+        result.brush = .hard
         result.size = size
         result.opacity = opacity
-        result.eraserProfile = profile
+        result.profile = profile
         return result
+    }
+
+    var recipe: BrushRecipe {
+        BrushRecipe(applying(to: BrushSettings()))
     }
 }
 struct BrushSettings {
@@ -494,9 +516,8 @@ struct BrushSettings {
         get { profiles[brush] ?? BrushProfile.defaultProfile(for: brush) }
         set { profiles[brush] = newValue }
     }
-    var eraserProfile = BrushProfile.defaultProfile(for: .hard)
     func strokeProfile(for tool: Tool) -> BrushProfile {
-        tool == .eraser ? eraserProfile : profile
+        profile
     }
     var wandContiguous = true
     var wandSampleAllLayers = true
@@ -550,13 +571,13 @@ struct StrokeSampler {
     }
     private func dab(_ s: Sample, angle: Float, holdElapsed: Double? = nil) -> Dab {
         let p = clamp(s.pressure, 0.001, 1)
-        let brush = tool == .eraser ? Brush.hard : settings.brush
+        let brush = settings.brush
         var (width, aspect) = profile.tipScale(for: brush, pressure: p, tilt: s.tilt)
         let flowFactor: Float = profile.pressureFlowEnabled
             ? profile.flowPressureMin + (1 - profile.flowPressureMin) * pow(p, profile.flowPressureCurve)
             : 1.0
         var flow: Float
-        if brush == .air && tool != .eraser {
+        if brush == .air {
             if let holdElapsed {
                 let effective = clamp(profile.flow * flowFactor, 0.005, 1.0)
                 flow = clamp(1 - exp(-Float(holdElapsed) * (3.2 * effective)), 0.001, 1.0)
@@ -565,7 +586,7 @@ struct StrokeSampler {
                 let sp = clamp(profile.spacing, 0.02, 1.50)
                 flow = clamp(1 - pow(1 - base, sp / 0.51), 0.001, 1.0)
             }
-        } else if brush == .nineteen && tool != .eraser {
+        } else if brush == .nineteen {
             let base = clamp(profile.flow * flowFactor, 0.01, 0.99)
             // The shallow tip puts less of each overlapping dab in contact with the stroke.
             let contact: Float = profile.tipShape == .obtuseTriangle ? 1.55 : 1
@@ -591,7 +612,7 @@ struct StrokeSampler {
     private func spacing(_ d: Dab) -> CGFloat {
         let sp = tool == .smudge ? 0.14 : CGFloat(clamp(profile.spacing, 0.02, 1.50))
         var span = d.shape.z * 2
-        if tool == .brush && profile.tipShape == .bristle {
+        if tool.isBrushStroke && profile.tipShape == .bristle {
             // A side-on footprint covers less of the stroke between successive dabs.
             let angle = d.dynamics.x - d.bristleDirection
             span *= max(0.48, hypot(cos(angle), d.dynamics.y * sin(angle)))
@@ -614,7 +635,7 @@ struct StrokeSampler {
             previous = s
             lastRaw = s
             // A following tip can start as soon as there is tilt or a direction of travel.
-            if tool == .brush && profile.followDirection && profile.tiltDirection(s.tilt, for: settings.brush) == nil {
+            if tool.isBrushStroke && profile.followDirection && profile.tiltDirection(s.tilt, for: settings.brush) == nil {
                 initialSample = s
                 return []
             }
@@ -623,7 +644,7 @@ struct StrokeSampler {
         var end = s
         let dt = clamp(s.time - start.time, 0.0005, 0.25)
         end.pressure = start.pressure + (s.pressure - start.pressure) * Float(1 - exp(-dt / 0.006))
-        if tool == .brush && (profile.smoothing > 0 || profile.predictionMs > 0) {
+        if tool.isBrushStroke && (profile.smoothing > 0 || profile.predictionMs > 0) {
             end.point = trackMotion(s, previous: start.point)
         }
         return segment(start, end)
@@ -673,7 +694,7 @@ struct StrokeSampler {
             y: previous.y + positionAlpha * (s.point.y - previous.y))
     }
     func predictedDabs() -> [Dab] {
-        guard tool == .brush, profile.predictionMs > 0, let start = previous else { return [] }
+        guard tool.isBrushStroke, profile.predictionMs > 0, let start = previous else { return [] }
         let speed = hypot(predictionVelocity.x, predictionVelocity.y)
         guard speed > 0 else { return [] }
         // Cap work at one GPU batch (spacing >= 0.55 px), and the visible lead at 24 points.
@@ -726,7 +747,7 @@ struct StrokeSampler {
     mutating func finish() -> [Dab] {
         predictionVelocity = .zero
         // Release follows the measured tip, even when the low-pass filter was trailing it.
-        if tool == .brush && profile.smoothing > 0,
+        if tool.isBrushStroke && profile.smoothing > 0,
            let start = previous, let raw = lastRaw,
            start.point.distance(raw.point) > 0.0001
         {
@@ -746,7 +767,7 @@ struct StrokeSampler {
     mutating func airHold(_ s: Sample, elapsed: Double) -> [Dab] {
         predictionVelocity = .zero
         var sample = s
-        if tool == .brush && profile.smoothing > 0, let prev = previous {
+        if tool.isBrushStroke && profile.smoothing > 0, let prev = previous {
             sample.point = prev.point
         }
         var dabs = resolveStart(angle: 0)

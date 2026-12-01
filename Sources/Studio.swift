@@ -9,7 +9,7 @@ final class ColorPair: Plane {
     init(_ studio: Studio) {
         self.studio = studio
         super.init()
-        toolTip = "点击前景色打开调色板 · 点击背景色或按 X 交换颜色"
+        toolTip = "点击前景色打开调色板 · 点击背景色交换 (X) · 右键设置透明色"
         setAccessibilityRole(.group)
         setAccessibilityLabel("前景色与背景色")
         setAccessibilityCustomActions([
@@ -23,19 +23,39 @@ final class ColorPair: Plane {
                 self.studio.swapColors()
                 return true
             },
+            NSAccessibilityCustomAction(name: "切换透明色（画笔橡皮模式）") { [weak self] in
+                guard let self else { return false }
+                self.studio.toggleTransparentInk()
+                return true
+            },
+            NSAccessibilityCustomAction(name: "将背景色设为透明") { [weak self] in
+                guard let self else { return false }
+                self.studio.toggleBackgroundTransparent()
+                return true
+            },
         ])
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    func syncAccessibilityValue() {
+        let fg = studio.isTransparentForeground ? "透明色（擦除模式）" : studio.settings.color.hex
+        let bg = studio.isTransparentBackground ? "透明色" : studio.background.hex
+        setAccessibilityValue("前景色：\(fg)，背景色：\(bg)")
+    }
+
     override func draw(_ r: NSRect) {
-        let specs: [(CGRect, CGFloat, InkColor)] = [
-            (bgRect, 3, studio.background),
-            (fgRect, 3.5, studio.settings.color),
+        let specs: [(CGRect, CGFloat, InkColor, Bool, Bool)] = [
+            (bgRect, 3, studio.background, studio.isTransparentBackground, false),
+            (fgRect, 3.5, studio.settings.color, studio.isTransparentForeground, studio.isTransparentForeground),
         ]
-        for (b, radius, c) in specs {
+        for (b, radius, c, transparent, accentRing) in specs {
             let rounded = NSBezierPath(roundedRect: b, xRadius: radius, yRadius: radius)
-            c.ns.setFill()
-            rounded.fill()
+            if transparent {
+                Theme.drawTransparencyCheckerboard(in: b, clipPath: rounded, cellSize: 3.5, appearance: effectiveAppearance)
+            } else {
+                c.ns.setFill()
+                rounded.fill()
+            }
             NSColor.white.withAlphaComponent(0.58).setStroke()
             let inner = NSBezierPath(
                 roundedRect: b.insetBy(dx: 0.75, dy: 0.75),
@@ -47,6 +67,12 @@ final class ColorPair: Plane {
             Theme.secondary.withAlphaComponent(0.75).setStroke()
             rounded.lineWidth = 1
             rounded.stroke()
+            if accentRing {
+                let ring = NSBezierPath(roundedRect: b.insetBy(dx: -0.75, dy: -0.75), xRadius: radius + 0.75, yRadius: radius + 0.75)
+                Theme.accent.setStroke()
+                ring.lineWidth = 1.5
+                ring.stroke()
+            }
         }
     }
 
@@ -57,6 +83,26 @@ final class ColorPair: Plane {
         } else {
             studio.swapColors()
         }
+    }
+
+    override func rightMouseDown(with e: NSEvent) {
+        let menu = NSMenu()
+        let toggleFG = studio.item(menu, "透明色（画笔橡皮模式）    C") { [weak self] in
+            self?.studio.toggleTransparentInk()
+        }
+        toggleFG.state = studio.isTransparentForeground ? .on : .off
+        let toggleBG = studio.item(menu, "将背景色设为透明") { [weak self] in
+            self?.studio.toggleBackgroundTransparent()
+        }
+        toggleBG.state = studio.isTransparentBackground ? .on : .off
+        menu.addItem(.separator())
+        studio.item(menu, "交换前景与背景色    X") { [weak self] in
+            self?.studio.swapColors()
+        }
+        studio.item(menu, "恢复默认黑白色    D") { [weak self] in
+            self?.studio.resetDefaultColors()
+        }
+        NSMenu.popUpContextMenu(menu, with: e, for: self)
     }
 }
 
@@ -127,6 +173,7 @@ final class Workspace: Plane {
     let pair: ColorPair
     var dividers = [Plane]()
     weak var brushPresetButton: NSButton?
+    weak var eraserPresetButton: NSButton?
     weak var wandToleranceMetric: Metric?
 
     private var unobscuredWidth: CGFloat { max(0, bounds.width - safeAreaInsets.right) }
@@ -168,7 +215,8 @@ final class Workspace: Plane {
         options.addSubview(optionsScroll)
 
         for t in Tool.allCases {
-            let hint = t.title + "  " + t.key + (t.isFillTool ? " · 右键切换" : "")
+            let suffix = t.isFillTool ? " · 右键切换" : (t == .eraser ? " · 右键选择笔刷" : "")
+            let hint = t.title + "  " + t.key + suffix
             let b = ActionButton(t.icon, tip: hint, style: .tool, activeGlyph: t.activeIcon) { s.use(t) }
             if t.isFillTool {
                 let menu = NSMenu(title: "填充工具")
@@ -178,6 +226,21 @@ final class Workspace: Plane {
                 }
                 b.menu = menu
                 b.isHidden = t != s.fillTool
+            } else if t == .eraser {
+                let menu = NSMenu(title: "橡皮擦")
+                s.item(menu, "打开笔刷库选择橡皮…") { [weak s] in
+                    guard let s else { return }
+                    s.use(.eraser)
+                    s.showBrushLibrary()
+                }
+                s.item(menu, "同步当前画笔作为橡皮") { [weak s] in s?.syncEraserToCurrentBrush() }
+                menu.addItem(.separator())
+                s.item(menu, "重置当前橡皮参数") { [weak s] in
+                    guard let s else { return }
+                    if s.tool != .eraser { s.use(.eraser) }
+                    s.resetPreset()
+                }
+                b.menu = menu
             }
             toolButtons[t] = b
             rail.addSubview(b)
@@ -388,6 +451,7 @@ final class Workspace: Plane {
         items = []
         optionUpdates = []
         brushPresetButton = nil
+        eraserPresetButton = nil
         wandToleranceMetric = nil
 
         makeToolOptions(compact: layout.compact, inInspector: false, add: { view, width, tightAfter, divider in
@@ -403,7 +467,7 @@ final class Workspace: Plane {
         makeToolOptions(compact: false, inInspector: true, add: { view, _, _, _ in add(view) }, update: update)
     }
 
-    private func syncOptionValues() {
+    func syncOptionValues() {
         optionUpdates.forEach { $0() }
         s.inspector.syncToolOptions()
     }
@@ -460,7 +524,8 @@ final class Workspace: Plane {
             }
             add(button, width, divider: divider)
             update {
-                let erasing = s.tool == .willow && (s.engine.willow?.mode ?? s.willowMode) == .erase
+                let erasing = (s.tool == .willow && (s.engine.willow?.mode ?? s.willowMode) == .erase)
+                    || (s.tool == .brush && s.isTransparentForeground)
                 button.isEnabled = !erasing
                 button.chosen = !erasing && s.settings.pigment
             }
@@ -472,7 +537,7 @@ final class Workspace: Plane {
             }, compact ? 30 : 60, divider: divider)
         }
 
-        if s.tool != .brush && !inInspector {
+        if !s.tool.isBrushStroke && !inInspector {
             let (badge, width) = makeToolBadge(s.tool)
             add(badge, width, divider: true)
         }
@@ -486,10 +551,70 @@ final class Workspace: Plane {
             presetBtn.lineBreakMode = .byTruncatingTail
             presetBtn.toolTip = "打开笔刷库"
             if !inInspector { brushPresetButton = presetBtn }
-            add(presetBtn, compact ? 80 : 114, divider: true)
+            add(presetBtn, compact ? 76 : 108, tightAfter: true)
             update {
                 presetBtn.title = s.selectedPreset.title
                 presetBtn.setAccessibilityLabel("打开笔刷库，当前" + presetBtn.title)
+            }
+
+            let eraseToggle = ActionButton("eraser", compact ? "" : "擦除", tip: "当前画笔透明擦除模式 C",
+                                           style: .prominent, activeGlyph: "eraser.fill") {
+                s.toggleTransparentInk()
+            }
+            addToggle(eraseToggle, compact ? 28 : 56, divider: true) { s.isTransparentForeground }
+
+            let size = metric("笔尖", min: 1, max: 512, suffix: " px", log: true, decimals: 1) { v in
+                s.settings.size = CGFloat(v)
+                s.saveSize()
+                s.inspector.refreshBrushPreview()
+                s.stage.input.needsDisplay = true
+            }
+            addMetric(size, compact ? 72 : 106, tightAfter: true) { s.settings.size }
+
+            let pressureSize = ActionButton("scribble.variable", tip: "压感控制大小", style: .subtleToggle) {
+                s.settings.profile.pressureSizeEnabled.toggle()
+                s.syncBrushUI()
+            }
+            addToggle(pressureSize, compact ? 26 : 28, divider: true) { s.settings.profile.pressureSizeEnabled }
+
+            let op = metric("不透明度", min: 1, max: 100, suffix: "%") { v in
+                s.settings.opacity = Float(v / 100)
+                s.inspector.refreshBrushPreview()
+            }
+            addMetric(op, compact ? 82 : 100, tightAfter: true) { Double(s.settings.opacity) * 100 }
+
+            let pressureOpacity = ActionButton("circle.lefthalf.filled", tip: "压感控制不透明度", style: .subtleToggle) {
+                s.settings.profile.pressureOpacityEnabled.toggle()
+                s.syncBrushUI()
+            }
+            addToggle(pressureOpacity, compact ? 26 : 28, divider: true) { s.settings.profile.pressureOpacityEnabled }
+
+            let flowMetric = metric("流量", min: 1, max: 100, suffix: "%") { v in
+                s.settings.profile.flow = clamp(Float(v / 100), 0.01, 1.0)
+                s.inspector.syncBrushParams()
+            }
+            addMetric(flowMetric, compact ? 66 : 92, tightAfter: true) { Double(s.settings.profile.flow) * 100 }
+
+            let pressureFlow = ActionButton("drop.halffull", tip: "压感控制流量", style: .subtleToggle) {
+                s.settings.profile.pressureFlowEnabled.toggle()
+                s.syncBrushUI()
+            }
+            addToggle(pressureFlow, compact ? 26 : 28, divider: true) { s.settings.profile.pressureFlowEnabled }
+
+            addPigmentToggle(compact ? 28 : 92)
+        } else if s.tool == .eraser {
+            let presetBtn = NSButton(title: s.selectedEraserPreset.title, target: self, action: #selector(openLibrary))
+            presetBtn.image = symbol("eraser.fill", 13)
+            presetBtn.imagePosition = .imageLeading
+            presetBtn.isBordered = false
+            presetBtn.font = .systemFont(ofSize: 12, weight: .medium)
+            presetBtn.lineBreakMode = .byTruncatingTail
+            presetBtn.toolTip = "打开笔刷库选择橡皮擦笔刷"
+            if !inInspector { eraserPresetButton = presetBtn }
+            add(presetBtn, compact ? 76 : 108, divider: true)
+            update {
+                presetBtn.title = s.selectedEraserPreset.title
+                presetBtn.setAccessibilityLabel("打开笔刷库选择橡皮，当前" + presetBtn.title)
             }
 
             let size = metric("笔尖", min: 1, max: 512, suffix: " px", log: true, decimals: 1) { v in
@@ -498,69 +623,44 @@ final class Workspace: Plane {
                 s.inspector.refreshBrushPreview()
                 s.stage.input.needsDisplay = true
             }
-            addMetric(size, compact ? 72 : 110, tightAfter: true) { s.settings.size }
+            addMetric(size, compact ? 72 : 106, tightAfter: true) { s.settings.size }
 
             let pressureSize = ActionButton("scribble.variable", tip: "压感控制大小", style: .subtleToggle) {
                 s.settings.profile.pressureSizeEnabled.toggle()
                 s.syncBrushUI()
             }
-            addToggle(pressureSize, 28, divider: true) { s.settings.profile.pressureSizeEnabled }
+            addToggle(pressureSize, compact ? 26 : 28, divider: true) { s.settings.profile.pressureSizeEnabled }
 
             let op = metric("不透明度", min: 1, max: 100, suffix: "%") { v in
                 s.settings.opacity = Float(v / 100)
                 s.inspector.refreshBrushPreview()
             }
-            addMetric(op, compact ? 82 : 104, tightAfter: true) { Double(s.settings.opacity) * 100 }
+            addMetric(op, compact ? 82 : 100, tightAfter: true) { Double(s.settings.opacity) * 100 }
 
             let pressureOpacity = ActionButton("circle.lefthalf.filled", tip: "压感控制不透明度", style: .subtleToggle) {
                 s.settings.profile.pressureOpacityEnabled.toggle()
                 s.syncBrushUI()
             }
-            addToggle(pressureOpacity, 28, divider: true) { s.settings.profile.pressureOpacityEnabled }
+            addToggle(pressureOpacity, compact ? 26 : 28, divider: true) { s.settings.profile.pressureOpacityEnabled }
 
             let flowMetric = metric("流量", min: 1, max: 100, suffix: "%") { v in
                 s.settings.profile.flow = clamp(Float(v / 100), 0.01, 1.0)
                 s.inspector.syncBrushParams()
             }
-            addMetric(flowMetric, compact ? 66 : 96, tightAfter: true) { Double(s.settings.profile.flow) * 100 }
+            addMetric(flowMetric, compact ? 66 : 92, tightAfter: true) { Double(s.settings.profile.flow) * 100 }
 
             let pressureFlow = ActionButton("drop.halffull", tip: "压感控制流量", style: .subtleToggle) {
                 s.settings.profile.pressureFlowEnabled.toggle()
                 s.syncBrushUI()
             }
-            addToggle(pressureFlow, 28, divider: true) { s.settings.profile.pressureFlowEnabled }
-
-            addPigmentToggle(compact ? 30 : 94)
-        } else if s.tool == .eraser {
-            let size = metric("笔尖", min: 1, max: 512, suffix: " px", log: true, decimals: 1) { v in
-                s.eraser.size = CGFloat(v)
-                s.stage.input.needsDisplay = true
-            }
-            addMetric(size, compact ? 72 : 110, tightAfter: true) { s.eraser.size }
-
-            let pressureSize = ActionButton("scribble.variable", tip: "压感控制大小", style: .subtleToggle) {
-                s.eraser.pressureSizeEnabled.toggle()
-                s.root.updateOptions()
-                s.stage.input.needsDisplay = true
-            }
-            addToggle(pressureSize, 28, divider: true) { s.eraser.pressureSizeEnabled }
-
-            let op = metric("不透明度", min: 1, max: 100, suffix: "%") { v in
-                s.eraser.opacity = Float(v / 100)
-            }
-            addMetric(op, compact ? 82 : 104, tightAfter: true) { Double(s.eraser.opacity) * 100 }
-
-            let pressureOpacity = ActionButton("circle.lefthalf.filled", tip: "压感控制不透明度", style: .subtleToggle) {
-                s.eraser.pressureOpacityEnabled.toggle()
-                s.root.updateOptions()
-            }
-            addToggle(pressureOpacity, 28, divider: true) { s.eraser.pressureOpacityEnabled }
+            addToggle(pressureFlow, compact ? 26 : 28, divider: true) { s.settings.profile.pressureFlowEnabled }
 
             let hardness = metric("硬度", min: 0, max: 100, suffix: "%") { v in
-                s.eraser.hardness = Float(v / 100)
+                s.settings.profile.hardness = clamp(Float(v / 100), 0, 1)
+                s.inspector.syncBrushParams()
             }
             hardness.slider.toolTip = "调整橡皮擦边缘的软硬"
-            addMetric(hardness, compact ? 66 : 96) { Double(s.eraser.hardness) * 100 }
+            addMetric(hardness, compact ? 66 : 86) { Double(s.settings.profile.hardness) * 100 }
         } else if s.tool == .smudge {
             let size = metric("笔尖", min: 1, max: 512, suffix: " px", log: true, decimals: 1) { v in
                 s.settings.size = CGFloat(v)
@@ -743,9 +843,19 @@ final class Workspace: Plane {
             ]
             for a in actions { add(ActionButton(a.0, a.1, tip: a.1, action: a.2), a.1.count > 2 ? 84 : 64) }
         } else if s.tool == .picker {
-            let hintLabel = Theme.label("取样所有可见图层 · 拖动对比取色", 11, color: inInspector ? Theme.secondary : Theme.chromeText)
-            let hintW = ceil(hintLabel.fittingSize.width) + 4
-            add(hintLabel, hintW)
+            let sourceControl = NSSegmentedControl(
+                labels: EyedropperSampleSource.allCases.map(\.title),
+                trackingMode: .selectOne,
+                target: self,
+                action: #selector(eyedropperSourceChanged(_:))
+            )
+            Theme.configureSegments(sourceControl, tabs: false)
+            sourceControl.setAccessibilityLabel("吸管取样范围")
+            sourceControl.toolTip = "切换吸管取样范围（所有可见图层 / 仅当前图层） ⇧I · 按住 ⌥ 临时取色同样生效"
+            add(sourceControl, 148)
+            update {
+                sourceControl.selectedSegment = EyedropperSampleSource.allCases.firstIndex(of: s.eyedropperSampleSource) ?? 0
+            }
         } else {
             add(ActionButton("arrow.down.right.and.arrow.up.left", "适合窗口", tip: "适合窗口 ⌘0") { s.stage.fit() }, 92)
             add(ActionButton("viewfinder", "100%", tip: "原始尺寸 ⌘1") { s.stage.setPixelZoom(1) }, 70)
@@ -766,6 +876,13 @@ final class Workspace: Plane {
     @objc private func gradientShapeChanged(_ sender: NSSegmentedControl) {
         s.gradient.shape = GradientShape(rawValue: sender.selectedSegment) ?? .linear
         syncOptionValues()
+    }
+
+    @objc private func eyedropperSourceChanged(_ sender: NSSegmentedControl) {
+        let all = EyedropperSampleSource.allCases
+        guard all.indices.contains(sender.selectedSegment) else { return }
+        s.setEyedropperSampleSource(all[sender.selectedSegment])
+        s.window?.makeFirstResponder(s.stage.input)
     }
 
     @objc private func openLibrary() { s.showBrushLibrary() }
@@ -1084,12 +1201,24 @@ final class Studio: NSObject, NSWindowDelegate {
     let presetStore: BrushPresetStore
     var workspaceState: WorkspaceState { didSet { scheduleWorkspaceSave() } }
     var pendingWorkspaceSave: DispatchWorkItem?
+    var suppressWorkspaceSave = false
     var settings = BrushSettings() { didSet { scheduleWorkspaceSave() } }
     var tool = Tool.brush
     var background = InkColor(hex: 0xffffff) { didSet { scheduleWorkspaceSave() } }
+    var transparentSlot: TransparentSlot = .none { didSet { scheduleWorkspaceSave() } }
+    var swappedFromTransparentBG = false { didSet { scheduleWorkspaceSave() } }
+    var isTransparentForeground: Bool { transparentSlot == .foreground }
+    var isTransparentBackground: Bool { transparentSlot == .background }
+    var eyedropperSampleSource: EyedropperSampleSource {
+        get { workspaceState.eyedropperSampleSource ?? .allLayers }
+        set { workspaceState.eyedropperSampleSource = newValue }
+    }
     lazy var panels = StudioPanels(self)
-    var paintingColors: (foreground: InkColor, background: InkColor)?
-    private var maskColors = (foreground: InkColor(hex: 0), background: InkColor(hex: 0xffffff))
+    var paintingColors: (foreground: InkColor, background: InkColor, transparentSlot: TransparentSlot, swappedFromTransparentBG: Bool)?
+    private var maskColors = (
+        foreground: InkColor(hex: 0), background: InkColor(hex: 0xffffff),
+        transparentSlot: TransparentSlot.none, swappedFromTransparentBG: false
+    )
     var gradient = GradientSettings()
     var liquifyMode: LiquifyMode {
         get { workspaceState.liquifyMode ?? .push }
@@ -1103,7 +1232,12 @@ final class Studio: NSObject, NSWindowDelegate {
     var willowOpacity: Float = 1
     private(set) var fillTool = Tool.bucket
     var gradientStops: [GradientStop] {
-        gradient.customStops ?? gradient.preset.stops(foreground: settings.color, background: background)
+        gradient.customStops ?? gradient.preset.stops(
+            foreground: settings.color,
+            background: background,
+            foregroundTransparent: isTransparentForeground,
+            backgroundTransparent: isTransparentBackground
+        )
     }
     var colorGradient: ColorGradient {
         let stops = gradientStops.map { stop -> GradientStop in
@@ -1173,12 +1307,15 @@ final class Studio: NSObject, NSWindowDelegate {
         self.recoveryStore.onFailure = { [weak self] text in self?.note(text) }
         engine.onGPUError = { [weak self] failure in self?.handleGPUFailure(failure) }
         self.recoveryStore.activateDocument(currentRecoveryDescriptor)
+        migrateLegacyEraserIfNeeded()
         let preset = selectedPreset
         workspaceState.currentBrush = preset.id
         (workspaceState.edits[preset.id] ?? preset.recipe).apply(to: &settings)
         sizes[settings.brush] = settings.size
         settings.color = workspaceState.foreground
         background = workspaceState.background
+        transparentSlot = workspaceState.transparentSlot ?? .none
+        swappedFromTransparentBG = transparentSlot == .foreground && (workspaceState.swappedFromTransparentBG ?? false)
         recent = Array(workspaceState.history.prefix(10))
         let splitView = StudioSplitView()
         splitView.isVertical = true
@@ -1299,15 +1436,16 @@ final class Studio: NSObject, NSWindowDelegate {
         guard window != nil else { return }
         selectionID = UUID()
         if engine.doc.editingMask && paintingColors == nil {
-            paintingColors = (settings.color, background)
-            (settings.color, background) = maskColors
+            paintingColors = (settings.color, background, transparentSlot, swappedFromTransparentBG)
+            (settings.color, background, transparentSlot, swappedFromTransparentBG) = maskColors
             inspector.syncGradient()
         } else if !engine.doc.editingMask, let saved = paintingColors {
-            maskColors = (settings.color, background)
+            maskColors = (settings.color, background, transparentSlot, swappedFromTransparentBG)
             paintingColors = nil
-            (settings.color, background) = saved
+            (settings.color, background, transparentSlot, swappedFromTransparentBG) = saved
             inspector.syncGradient()
         }
+        root.pair.syncAccessibilityValue()
         root.pair.needsDisplay = true
         if colorPopover.isShown { colorPopover.sync() }
         window.title = name
@@ -1363,15 +1501,71 @@ final class Studio: NSObject, NSWindowDelegate {
         }
     }
 
-    func strokeSettings(for tool: Tool) -> BrushSettings {
-        tool == .eraser ? eraser.applying(to: settings) : settings
+    var activeTipSize: CGFloat {
+        get {
+            switch tool {
+            case .liquify: return liquifySize
+            default: return settings.size
+            }
+        }
+        set {
+            switch tool {
+            case .liquify:
+                let limits = LiquifyStroke.sizes
+                liquifySize = clamp(newValue, limits.lowerBound, limits.upperBound)
+            default:
+                settings.size = clamp(newValue, 1, 512)
+            }
+        }
+    }
+
+    var activeTipHardness: CGFloat? {
+        get { tool.isBrushStroke ? CGFloat(settings.profile.hardness) : nil }
+        set {
+            guard tool.isBrushStroke, let newValue else { return }
+            settings.profile.hardness = Float(clamp(newValue, 0, 1))
+        }
+    }
+
+    func applyInteractiveTipResize(size: CGFloat, hardness: CGFloat?) {
+        suppressWorkspaceSave = true
+        defer { suppressWorkspaceSave = false }
+        activeTipSize = size
+        if let hardness { activeTipHardness = hardness }
+        root.syncOptionValues()
+        if tool.isBrushStroke { inspector.brushParamsView.sync() }
+        stage.input.needsDisplay = true
+    }
+
+    func commitInteractiveTipResize() {
+        saveSize()
+        stashActiveBrush()
+        scheduleWorkspaceSave()
+        if tool.isBrushStroke { inspector.refreshBrushPreview() }
+        root.updateOptions()
+        stage.input.needsDisplay = true
+    }
+
+    func strokeSettings(for targetTool: Tool) -> BrushSettings {
+        if targetTool == .eraser && tool != .eraser {
+            var copy = settings
+            storedEraserRecipe.apply(to: &copy)
+            return copy
+        }
+        return settings
     }
 
     func setWillowMode(_ mode: WillowMode) {
         if tool != .willow { use(.willow) }
         if mode != willowMode { stage.input.cancelWillowContact() }
         willowMode = mode
-        root.updateOptions()
+        if mode == .fill && isTransparentForeground {
+            transparentSlot = swappedFromTransparentBG ? .background : .none
+            swappedFromTransparentBG = false
+            syncColorUI()
+        } else {
+            root.updateOptions()
+        }
         window?.makeFirstResponder(stage.input)
     }
 
@@ -1382,12 +1576,16 @@ final class Studio: NSObject, NSWindowDelegate {
         saveSize()
         if tool == .bucket && t != .bucket { selectionID = UUID() }
         let previousTool = tool
-        if previousTool == .brush && t != .brush { stashBrush() }
+        if previousTool.isBrushStroke && t != previousTool { stashActiveBrush() }
         tool = t
         if t.isFillTool { fillTool = t }
         if t == .brush {
             if previousTool != .brush {
-                (workspaceState.edits[workspaceState.currentBrush] ?? selectedPreset.recipe).apply(to: &settings)
+                storedBrushRecipe.apply(to: &settings)
+            }
+        } else if t == .eraser {
+            if previousTool != .eraser {
+                storedEraserRecipe.apply(to: &settings)
             }
         } else if t == .smudge {
             settings.size = smudgeSize
@@ -1395,7 +1593,7 @@ final class Studio: NSObject, NSWindowDelegate {
         if previousTool != t { inspector.toolDidChange() }
         if t == .transform { _ = engine.startTransform() }
         root.updateOptions()
-        if (previousTool == .brush) != (t == .brush) { inspector.syncBrushParams() }
+        if previousTool != t && (previousTool.isBrushStroke || t.isBrushStroke) { inspector.syncBrushParams() }
         stage.input.updatePointer()
         stage.input.needsDisplay = true
         updateStatus()
@@ -1497,7 +1695,7 @@ final class Studio: NSObject, NSWindowDelegate {
 
     func showBrushParameters() {
         guard window?.isVisible == true else { return }
-        if tool != .brush { use(.brush) }
+        if !tool.isBrushStroke { use(.brush) }
         if panels.reveal(.parameters) {
             panels.windows[.parameters]?.makeKey()
             inspector.brushParamsView.focusTipControl()
@@ -1505,7 +1703,7 @@ final class Studio: NSObject, NSWindowDelegate {
         }
         inspector.showBrushParameters()
         setInspectorShown(true) { [weak self] in
-            guard let self, tool == .brush else { return }
+            guard let self, tool.isBrushStroke else { return }
             let parameters = inspector.brushParamsView
             guard parameters.window === window, !parameters.isHiddenOrHasHiddenAncestor else { return }
             parameters.focusTipControl()
@@ -1564,16 +1762,28 @@ final class Studio: NSObject, NSWindowDelegate {
         stage.input.needsDisplay = true
     }
 
-    func setColor(_ c: InkColor, remember: Bool = true) {
-        settings.color = engine.doc.editingMask ? c.grayscale : c
+    private func syncColorUI() {
         inspector.picker.sync()
         inspector.syncGradient()
         if colorPopover.isShown { colorPopover.sync() }
+        root.pair.syncAccessibilityValue()
         root.pair.needsDisplay = true
+        root.updateOptions()
+        stage.input.needsDisplay = true
+    }
+
+    func setColor(_ c: InkColor, remember: Bool = true) {
+        settings.color = engine.doc.editingMask ? c.grayscale : c
+        if transparentSlot == .foreground {
+            transparentSlot = swappedFromTransparentBG ? .background : .none
+            swappedFromTransparentBG = false
+        }
+        syncColorUI()
         if remember { rememberColor() }
     }
 
     func rememberColor() {
+        guard !isTransparentForeground else { return }
         recent.removeAll { $0 == settings.color }
         recent.insert(settings.color, at: 0)
         recent = Array(recent.prefix(10))
@@ -1582,13 +1792,105 @@ final class Studio: NSObject, NSWindowDelegate {
     }
 
     func swapColors() {
-        let old = settings.color
-        setColor(background)
-        background = old
-        inspector.picker.sync()
-        inspector.syncGradient()
-        if colorPopover.isShown { colorPopover.sync() }
-        root.pair.needsDisplay = true
+        let oldFG = settings.color
+        let oldBG = background
+        settings.color = engine.doc.editingMask ? oldBG.grayscale : oldBG
+        background = engine.doc.editingMask ? oldFG.grayscale : oldFG
+        switch transparentSlot {
+        case .none:
+            swappedFromTransparentBG = false
+        case .background:
+            transparentSlot = .foreground
+            swappedFromTransparentBG = true
+        case .foreground:
+            transparentSlot = .background
+            swappedFromTransparentBG = false
+        }
+        syncColorUI()
+    }
+
+    func toggleTransparentInk() {
+        switch transparentSlot {
+        case .none:
+            transparentSlot = .foreground
+            swappedFromTransparentBG = false
+            note("透明色 · 画笔擦除模式")
+        case .foreground:
+            if swappedFromTransparentBG {
+                let oldFG = settings.color
+                settings.color = engine.doc.editingMask ? background.grayscale : background
+                background = engine.doc.editingMask ? oldFG.grayscale : oldFG
+                transparentSlot = .background
+                swappedFromTransparentBG = false
+            } else {
+                transparentSlot = .none
+            }
+            note("恢复绘制颜色")
+        case .background:
+            let oldFG = settings.color
+            settings.color = engine.doc.editingMask ? background.grayscale : background
+            background = engine.doc.editingMask ? oldFG.grayscale : oldFG
+            transparentSlot = .foreground
+            swappedFromTransparentBG = true
+            note("透明色 · 画笔擦除模式")
+        }
+        syncColorUI()
+    }
+
+    func setBackgroundTransparent(_ enabled: Bool) {
+        if enabled {
+            switch transparentSlot {
+            case .none:
+                transparentSlot = .background
+                swappedFromTransparentBG = false
+            case .foreground:
+                if swappedFromTransparentBG {
+                    let oldFG = settings.color
+                    settings.color = engine.doc.editingMask ? background.grayscale : background
+                    background = engine.doc.editingMask ? oldFG.grayscale : oldFG
+                }
+                transparentSlot = .background
+                swappedFromTransparentBG = false
+            case .background:
+                return
+            }
+            note("背景色已设为透明（按 X 切换擦除）")
+        } else {
+            if transparentSlot == .background {
+                transparentSlot = .none
+                swappedFromTransparentBG = false
+                note("背景色已恢复不透明")
+            } else if transparentSlot == .foreground && swappedFromTransparentBG {
+                swappedFromTransparentBG = false
+            } else {
+                return
+            }
+        }
+        syncColorUI()
+    }
+
+    func toggleBackgroundTransparent() {
+        setBackgroundTransparent(!isTransparentBackground)
+    }
+
+    func resetDefaultColors() {
+        background = InkColor(hex: 0xffffff)
+        transparentSlot = .none
+        swappedFromTransparentBG = false
+        setColor(InkColor(hex: 0), remember: true)
+    }
+
+    func setEyedropperSampleSource(_ source: EyedropperSampleSource, notify: Bool = false) {
+        guard eyedropperSampleSource != source else { return }
+        eyedropperSampleSource = source
+        root.updateOptions()
+        if notify {
+            note(source == .currentLayer ? "吸管取样：仅当前图层" : "吸管取样：所有可见图层")
+        }
+    }
+
+    func toggleEyedropperSampleSource() {
+        setEyedropperSampleSource(eyedropperSampleSource == .allLayers ? .currentLayer : .allLayers, notify: true)
     }
 
     func colorPanel() {
@@ -1635,7 +1937,11 @@ final class Studio: NSObject, NSWindowDelegate {
             }
             if [51, 117].contains(event.keyCode) {
                 if event.modifierFlags.contains(.option) {
-                    engine.editPixels(fill: settings.color)
+                    if isTransparentForeground {
+                        engine.clearPixels()
+                    } else {
+                        engine.editPixels(fill: settings.color)
+                    }
                 } else {
                     engine.clearPixels()
                 }
@@ -1645,11 +1951,10 @@ final class Studio: NSObject, NSWindowDelegate {
                 let opacity: Float = n == 0 ? 1 : Float(n) / 10
                 switch tool {
                 case .willow: willowOpacity = opacity
-                case .eraser: eraser.opacity = opacity
                 default: settings.opacity = opacity
                 }
                 root.updateOptions()
-                if tool == .brush { inspector.refreshBrushPreview() }
+                if tool.isBrushStroke { inspector.refreshBrushPreview() }
                 return true
             }
             let leftBracket = ch == "[" || ch == "【" || ch == "［"
@@ -1658,19 +1963,13 @@ final class Studio: NSObject, NSWindowDelegate {
                 leftBracket || rightBracket || ch == "{" || ch == "}"
             {
                 let step: Float = leftBracket || ch == "{" ? -0.05 : 0.05
-                if tool == .eraser {
-                    eraser.hardness = clamp(eraser.hardness + step, 0, 1)
-                    root.updateOptions()
-                    note("橡皮擦硬度 \(Int((eraser.hardness * 100).rounded()))%")
-                    return true
-                }
-                guard tool == .brush else { return true }
+                guard tool.isBrushStroke else { return true }
                 let hardness = clamp(settings.profile.hardness + step, 0, 1)
                 if hardness != settings.profile.hardness {
                     settings.profile.hardness = hardness
                     syncBrushUI()
                 }
-                note("笔刷硬度 \(Int((hardness * 100).rounded()))%")
+                note((tool == .eraser ? "橡皮擦硬度 " : "笔刷硬度 ") + "\(Int((hardness * 100).rounded()))%")
                 return true
             }
             if leftBracket || rightBracket {
@@ -1684,16 +1983,11 @@ final class Studio: NSObject, NSWindowDelegate {
                     stage.input.needsDisplay = true
                     return true
                 }
-                let current = tool == .eraser ? eraser.size : settings.size
-                let size = clamp(rightBracket ? current * sizeFactor : current / sizeFactor, 1, 512)
-                if tool == .eraser {
-                    eraser.size = size
-                } else {
-                    settings.size = size
-                    saveSize()
-                }
+                let size = clamp(rightBracket ? settings.size * sizeFactor : settings.size / sizeFactor, 1, 512)
+                settings.size = size
+                saveSize()
                 root.updateOptions()
-                if tool == .brush { inspector.refreshBrushPreview() }
+                if tool.isBrushStroke { inspector.refreshBrushPreview() }
                 stage.input.needsDisplay = true
                 return true
             }
@@ -1701,9 +1995,16 @@ final class Studio: NSObject, NSWindowDelegate {
                 swapColors()
                 return true
             }
+            if ch == "c", !event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.option) {
+                if !event.isARepeat { toggleTransparentInk() }
+                return true
+            }
             if ch == "d" {
-                background = InkColor(hex: 0xffffff)
-                setColor(InkColor(hex: 0))
+                resetDefaultColors()
+                return true
+            }
+            if ch == "i", event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.option) {
+                if !event.isARepeat { toggleEyedropperSampleSource() }
                 return true
             }
             if ch == "f" {
@@ -1765,6 +2066,11 @@ final class Studio: NSObject, NSWindowDelegate {
             note("请选择可见的绘画图层")
             return
         }
+        let clearWithTransparent = isTransparentForeground
+        if clearWithTransparent && !engine.doc.editingMask && target.info.alphaLock {
+            note("图层已锁定透明像素")
+            return
+        }
         if !engine.doc.editingMask && target.info.alphaLock && target.tiles.isEmpty { return }
         guard !bucketFillPending else {
             note("正在填充")
@@ -1795,7 +2101,13 @@ final class Studio: NSObject, NSWindowDelegate {
                       self.engine.stroke == nil, self.engine.floating == nil
                 else { return }
                 do {
-                    if let coverage = try result.get() { self.engine.fillBucket(coverage, color: color) }
+                    if let coverage = try result.get() {
+                        if clearWithTransparent {
+                            self.engine.clearBucket(coverage)
+                        } else {
+                            self.engine.fillBucket(coverage, color: color)
+                        }
+                    }
                 } catch {
                     self.note(error.localizedDescription)
                 }

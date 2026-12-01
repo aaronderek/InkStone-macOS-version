@@ -359,6 +359,12 @@ extension Engine {
         editPixels(fill: color, coverage: coverage, label: "油漆桶填充")
     }
 
+    func clearBucket(_ bytes: [UInt8]) {
+        guard bytes.count == doc.width * doc.height else { return }
+        let coverage = PixelMask(bytes, doc.width, doc.height, gpu)
+        editPixels(fill: nil, coverage: coverage, label: "油漆桶擦除")
+    }
+
     private func editPixels(fill color: InkColor?, coverage: PixelMask?, label: String) {
         let id = doc.active
         guard let layer = doc.layers[id], doc.isVisible(id) else { return }
