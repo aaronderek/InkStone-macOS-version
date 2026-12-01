@@ -241,16 +241,16 @@ final class DocumentToolbar: NSObject, NSToolbarDelegate, NSToolbarItemValidatio
     let toolbar = NSToolbar(identifier: "InkstoneDocumentToolbarV2")
     private(set) lazy var titleButton = DocumentTitleButton(target: self, action: #selector(renameFromTitle))
     private(set) lazy var namePopover = DocumentNamePopover(studio)
-    private let commands: [(String, String, String, String)] = [
-        ("gallery", "图库", "square.grid.2x2", "保存并返回作品库 ⇧⌘G"),
-        ("undo", "撤销", "arrow.uturn.backward", "撤销 ⌘Z"),
-        ("redo", "重做", "arrow.uturn.forward", "重做 ⇧⌘Z"),
-        ("brushParams", "笔刷参数", "slider.horizontal.3", "显示笔刷参数 ⌥⌘B"),
-        ("save", "保存", "square.and.arrow.down", "保存画稿 ⌘S"),
-        ("export", "导出", "square.and.arrow.up", "导出 PNG / JPEG / 画稿 ⌥⇧⌘E"),
-        ("fit", "适合窗口", "arrow.down.right.and.arrow.up.left", "适合窗口 ⌘0"),
-        ("flipH", "水平翻转视图", "arrow.left.and.right.righttriangle.left.righttriangle.right", "水平翻转视图 F"),
-        ("inspector", "检查器", "sidebar.trailing", "显示或隐藏检查器 ⌥⌘I"),
+    private let commands: [(id: String, label: String, symbol: String, baseTip: String, action: ShortcutAction)] = [
+        ("gallery", "图库", "square.grid.2x2", "保存并返回作品库", .fileReturnGallery),
+        ("undo", "撤销", "arrow.uturn.backward", "撤销", .editUndo),
+        ("redo", "重做", "arrow.uturn.forward", "重做", .editRedo),
+        ("brushParams", "笔刷参数", "slider.horizontal.3", "显示笔刷参数", .panelBrushParams),
+        ("save", "保存", "square.and.arrow.down", "保存画稿", .fileSave),
+        ("export", "导出", "square.and.arrow.up", "导出 PNG / JPEG / 画稿", .fileExport),
+        ("fit", "适合窗口", "arrow.down.right.and.arrow.up.left", "适合窗口", .viewFit),
+        ("flipH", "水平翻转视图", "arrow.left.and.right.righttriangle.left.righttriangle.right", "水平翻转视图", .viewFlipHorizontal),
+        ("inspector", "检查器", "sidebar.trailing", "显示或隐藏检查器", .panelToggleInspector),
     ]
 
     init(_ s: Studio) {
@@ -276,13 +276,20 @@ final class DocumentToolbar: NSObject, NSToolbarDelegate, NSToolbarItemValidatio
         window.toolbar?.validateVisibleItems()
     }
 
+    func syncShortcutTooltips() {
+        for item in toolbar.items {
+            guard let c = commands.first(where: { $0.id == item.itemIdentifier.rawValue }) else { continue }
+            item.toolTip = studio.shortcuts.tooltip(c.baseTip, for: c.action)
+        }
+    }
+
     @objc func renameFromTitle() {
         guard titleButton.window?.isVisible == true else { return }
         namePopover.show(relativeTo: titleButton)
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        var ids = commands.map { NSToolbarItem.Identifier($0.0) }
+        var ids = commands.map { NSToolbarItem.Identifier($0.id) }
             + [Self.documentTitleID, .space, .flexibleSpace]
         if #available(macOS 14.0, *) {
             ids.append(.inspectorTrackingSeparator)
@@ -324,12 +331,12 @@ final class DocumentToolbar: NSObject, NSToolbarDelegate, NSToolbarItemValidatio
             if flag { item.view = titleButton }
             return item
         }
-        guard let c = commands.first(where: { $0.0 == id.rawValue }) else { return nil }
+        guard let c = commands.first(where: { $0.id == id.rawValue }) else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
-        item.label = c.1
-        item.paletteLabel = c.1
-        item.toolTip = c.3
-        item.image = NSImage(systemSymbolName: c.2, accessibilityDescription: c.1)
+        item.label = c.label
+        item.paletteLabel = c.label
+        item.toolTip = studio.shortcuts.tooltip(c.baseTip, for: c.action)
+        item.image = NSImage(systemSymbolName: c.symbol, accessibilityDescription: c.label)
         item.isBordered = true
         if id.rawValue == "gallery" {
             item.isNavigational = true
