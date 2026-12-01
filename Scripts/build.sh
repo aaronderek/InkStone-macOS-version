@@ -30,6 +30,10 @@ if [[ -n "$test_dir" ]]; then
         -c 'Delete :UTExportedTypeDeclarations' "$app/Info.plist"
 fi
 cp Resources/*.metal Resources/Spectral-LICENSE.txt Resources/Assets.car Resources/Inkstone.icns "$app/Resources/"
+if [[ -d Resources/WhatsNew ]]; then
+    rm -rf "$app/Resources/WhatsNew"
+    cp -R Resources/WhatsNew "$app/Resources/WhatsNew"
+fi
 binary="$app/MacOS/$executable"
 swiftc "${flags[@]}" -lsqlite3 -module-cache-path "${TMPDIR:-/tmp}/inkstone-swift-cache" "${sources[@]}" -o "$binary"
 codesign --force --sign - "$bundle"
