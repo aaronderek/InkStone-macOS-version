@@ -1274,7 +1274,7 @@ final class Studio: NSObject, NSWindowDelegate {
     let shortcuts: ShortcutStore
     private var shortcutsObserver: UUID?
     private lazy var shortcutSettings = ShortcutSettingsWindowController(store: shortcuts)
-    var shortcutMenuEntries: [(action: ShortcutAction, item: NSMenuItem, baseTitle: String)] = []
+    var shortcutMenuEntries: [(action: ShortcutAction, item: NSMenuItem, baseTitle: String, titleOnly: Bool)] = []
     var workspaceState: WorkspaceState { didSet { scheduleWorkspaceSave() } }
     var pendingWorkspaceSave: DispatchWorkItem?
     var suppressWorkspaceSave = false
@@ -1431,6 +1431,10 @@ final class Studio: NSObject, NSWindowDelegate {
             root.syncShortcutTooltips()
             documentToolbar.syncShortcutTooltips()
             stage.syncShortcutTooltips()
+            inspector.picker.syncShortcutTooltips()
+            if colorPopover.isShown {
+                colorPopover.colorView.syncShortcutTooltips()
+            }
         }
     }
 
@@ -1531,19 +1535,26 @@ final class Studio: NSObject, NSWindowDelegate {
         syncRecoveryCleanState()
         guard window != nil else { return }
         selectionID = UUID()
+        var maskColorStateChanged = false
         if engine.doc.editingMask && paintingColors == nil {
             paintingColors = (settings.color, background, transparentSlot, swappedFromTransparentBG)
             (settings.color, background, transparentSlot, swappedFromTransparentBG) = maskColors
             inspector.syncGradient()
+            maskColorStateChanged = true
         } else if !engine.doc.editingMask, let saved = paintingColors {
             maskColors = (settings.color, background, transparentSlot, swappedFromTransparentBG)
             paintingColors = nil
             (settings.color, background, transparentSlot, swappedFromTransparentBG) = saved
             inspector.syncGradient()
+            maskColorStateChanged = true
         }
         root.pair.syncAccessibilityValue()
         root.pair.needsDisplay = true
         if colorPopover.isShown { colorPopover.sync() }
+        if maskColorStateChanged {
+            root.updateOptions()
+            stage.input.needsDisplay = true
+        }
         window.title = name
         window.subtitle = "\(engine.doc.width) × \(engine.doc.height) px · \(engine.doc.dpi) DPI · \(engine.doc.colorSpace.title)"
         window.representedURL = libraryProjectID == nil ? projectURL : nil
@@ -1552,7 +1563,7 @@ final class Studio: NSObject, NSWindowDelegate {
         stage.syncMetalColorSpace()
         inspector.refresh()
         let hasSelection = stage.input.hasCommittedSelection
-        if tool.hasSelectionCommands && hasSelection != lastHasSelection {
+        if !maskColorStateChanged && tool.hasSelectionCommands && hasSelection != lastHasSelection {
             root.updateOptions()
         }
         lastHasSelection = hasSelection
@@ -1950,7 +1961,11 @@ final class Studio: NSObject, NSWindowDelegate {
             case .background:
                 return
             }
-            note("背景色已设为透明（按 X 切换擦除）")
+            if let swapKey = shortcuts.displayString(for: .colorSwap), !swapKey.isEmpty {
+                note("背景色已设为透明（按 \(swapKey) 切换擦除）")
+            } else {
+                note("背景色已设为透明")
+            }
         } else {
             if transparentSlot == .background {
                 transparentSlot = .none

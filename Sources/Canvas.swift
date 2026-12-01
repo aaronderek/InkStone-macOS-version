@@ -1647,6 +1647,7 @@ final class CanvasInput: NSView {
     }
 
     func cancelGesture() {
+        _ = cancelBrushResize()
         endContact()
         _ = cancelGradient()
         if let session = wandSession {
@@ -1964,12 +1965,18 @@ final class CanvasInput: NSView {
             stage.setScreenRotation(0, at: position(event))
         }
     }
-    private func shouldCaptureGestureKey(_ code: UInt16, modifiers: ShortcutModifiers) -> Bool {
+    private func shouldCaptureGestureKey(_ code: UInt16, modifiers: ShortcutModifiers, event: NSEvent) -> Bool {
+        if studio.shortcuts.action(forKeyDown: event, canvasOnly: true) != nil {
+            return false
+        }
         guard studio.shortcuts.isGestureTriggerKey(code) else { return false }
         let gestureActions: [ShortcutAction] = [.gesturePan, .gestureRotate, .gestureRotateAlt, .gestureResizeBrush, .gestureEyedropper]
         for action in gestureActions {
             guard let trigger = studio.shortcuts.gestureTrigger(for: action), trigger.keyCode == code else { continue }
-            if trigger.modifiers.isSubset(of: modifiers) || modifiers.intersection([.command, .control]).isEmpty {
+            if trigger.modifiers == modifiers {
+                return true
+            }
+            if modifiers.isEmpty && !trigger.modifiers.isEmpty {
                 return true
             }
         }
@@ -1993,7 +2000,7 @@ final class CanvasInput: NSView {
                 }
                 return
             }
-            if shouldCaptureGestureKey(code, modifiers: mods) {
+            if shouldCaptureGestureKey(code, modifiers: mods, event: e) {
                 if !e.isARepeat {
                     heldKeyCodes.insert(code)
                     updatePointer()
@@ -2031,6 +2038,9 @@ final class CanvasInput: NSView {
         guard super.resignFirstResponder() else { return false }
         heldKeyCodes.removeAll()
         heldModifiers = []
+        if cancelBrushResize() || gesture == .resizeReleased {
+            gesture = .idle
+        }
         if gesture == .rotate && rotationUsesShortcut {
             rotateTriggerKeyCode = nil
             rotationUsesShortcut = false

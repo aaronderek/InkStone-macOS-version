@@ -921,7 +921,7 @@ private final class WhatsNewStudioArtView: Plane {
             ("画笔", "J", false),
             ("透明色擦除", "L", true),
             ("切换吸管取样", "⇧;", false),
-            ("拖动调笔尖", "⌘⌥ + 拖动", true),
+            ("拖动调笔尖", "⌥⌘ + 拖动", true),
             ("撤销", "⌘⌫", false),
         ]
         for (i, row) in rows.enumerated() {
